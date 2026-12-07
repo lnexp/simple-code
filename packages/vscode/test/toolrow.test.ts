@@ -281,26 +281,6 @@ describe('审批卡挂在工具行下方（approval.md §4.2 位置 + 样式）'
     expect(out).toContain('/Users/x/proj-a/*、/Users/x/proj-b/*')
   })
 
-  it('批量预览掺隐藏路径：按项计数，隐藏路径标读写（2026-10-29）', () => {
-    const out = renderToStaticMarkup(
-      createElement(ToolRow, {
-        tool: toolItem({ id: 't1' }),
-        approval: {
-          ...approval,
-          category: 'multi' as const,
-          always: {
-            kind: 'paths',
-            dirs: ['/Users/x/proj-a'],
-            hidden: [{ path: '.gitignore', write: false }],
-          },
-        },
-        onReply: () => {},
-      }),
-    )
-    expect(out).toContain('始终允许这 2 项')
-    expect(out).toContain('/Users/x/proj-a/*、读 .gitignore')
-  })
-
   // 10-29 跟上时间线改版：去掉永远是当前目录的「来自」、和第一行重复的「触碰」，
   // 倒计时挪进按钮那一行
   const renderCard = (over: Record<string, unknown>) =>

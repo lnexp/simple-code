@@ -52,6 +52,8 @@
     "test/turn-queue-render.test.ts",
     "test/task-draft-render.test.ts",
     "test/settings-wiring.test.ts",
-    "test/task-rename.test.ts"
+    "test/task-rename.test.ts",
+    "test/review-compose.test.ts",
+    "test/review-render.test.ts"
   ]
 }

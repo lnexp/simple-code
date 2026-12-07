@@ -11,6 +11,8 @@ export type LineClientDeps<T> = {
   log?: (ev: Record<string, unknown>) => void
   /** 日志事件名（robot_connect / gateway_connect——各自的可 grep） */
   evName: { connect: string; disconnect: string }
+  /** 连上（含断线重连后）——M2 起网关侧用：补发跨项目任务的未送达回执 */
+  onConnect?: () => void
   /** [断开后的快重试, 慢重试] 毫秒。测试用小值 */
   retryMs?: [number, number]
 }
@@ -62,6 +64,7 @@ export function startLineClient<T>(deps: LineClientDeps<T>): {
       tries = 0
       written = null
       deps.log?.({ ev: deps.evName.connect })
+      deps.onConnect?.()
       write(JSON.stringify(deps.hello()))
       flush()
     })

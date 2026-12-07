@@ -114,7 +114,7 @@ function clipGoal(file: NoteFile, budget: number): string {
           s.length > limit ? `${s.slice(0, limit)}\n…（本节截断，全文 note read ${file.name}）` : s,
         )
         .join('\n') +
-      `\n\n> ⚠ 当前 goal 超过 note 总预算 ${budget}，已截断；请精简表述（进展细节移事件档案，目标与边界保留要点）`
+      `\n\n> ⚠ 当前 goal 超过 note 总预算 ${budget}，已截断；请精简表述（进展节只留要点，目标与边界优先保留）`
     if (tokens(text) <= budget || limit <= 100) return text
     limit = Math.floor(limit * 0.8)
   }

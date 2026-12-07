@@ -60,6 +60,7 @@ const state = (over: Partial<Extract<ToWebview, { type: 'state' }>> = {}): ToWeb
   presets: [],
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
   ...over,
 })
 
@@ -372,6 +373,8 @@ describe('预设选择器', () => {
           presets: ['line-a', 'line-b'],
           imagesEnabled: false,
           contextWindow: 0,
+          summaryInContext: true,
+          pullSegments: false,
           attendance: 'attended',
         },
       ],
@@ -403,6 +406,8 @@ describe('预设选择器', () => {
           presets: [],
           imagesEnabled: false,
           contextWindow: 0,
+          summaryInContext: true,
+          pullSegments: false,
           attendance: 'attended',
         },
       ],

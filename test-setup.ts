@@ -5,7 +5,6 @@ import { vi } from 'vitest'
 // 分支会把 fixture 测试指到真库上（2026-09-22 全套测试 10 红的根因）
 delete process.env.SIMPLE_CODE_MEMORY_DIR
 
-
 /**
  * 全局 setup：跑测试时挡掉运行日志的真写盘。
  *

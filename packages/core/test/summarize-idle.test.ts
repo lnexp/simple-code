@@ -120,26 +120,17 @@ const SUMMARY_SSE = (text: string) =>
 
 /**
  * 摘要用的 fetch。`gate` 非空时请求会卡在那儿，好观察「正在跑」的状态。
- * 记下每次请求的 body，用来断言不带工具、用了哪个模型
+ * 记下每次请求的 body，用来断言不带工具、用了哪个模型。
+ * 停归档（2026-12-04）前事件归类也打这个 fetch——那时靠 user 首行的
+ * [event-classify] 标记分流；现在摘要之外不该再有任何请求
  */
 function summaryFetch(text = '摘要内容') {
   const bodies: Record<string, unknown>[] = []
-  // 摘要落库后事件归类也会打这个 fetch（v3：单次判断）。分流记录：
-  // 分类请求的 user 首行是 EVENT_CLASSIFY_MARK 标记（无 tools 了）——
-  // 原有断言只看摘要，archiveBodies 可顺带断言「归类确实被触发」
-  const archiveBodies: Record<string, unknown>[] = []
   let release: (() => void) | undefined
   let gated = false
 
   const impl = (async (_url: string, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-    const msgs = Array.isArray(body.messages) ? (body.messages as { content?: unknown }[]) : []
-    const first =
-      typeof msgs[0]?.content === 'string'
-        ? msgs[0].content
-        : JSON.stringify(msgs[0]?.content ?? '')
-    const isArchive = first.includes('[event-classify]')
-    ;(isArchive ? archiveBodies : bodies).push(body)
+    bodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
     if (gated) await new Promise<void>((r) => (release = r))
     return new Response(
       new ReadableStream<Uint8Array>({
@@ -155,7 +146,6 @@ function summaryFetch(text = '摘要内容') {
   return {
     impl,
     bodies,
-    archiveBodies,
     calls: () => bodies.length,
     gate: () => {
       gated = true
@@ -270,6 +260,18 @@ describe('空闲摘要', () => {
 
     expect(f.calls()).toBe(1) // 前提：确实发了摘要请求
     expect(f.bodies[0]?.tools).toEqual([])
+  })
+
+  it('摘要落库后不再发事件归档请求（2026-12-04 停归档）', async () => {
+    const f = summaryFetch()
+    const { session } = await sessionWithHistory(f.impl)
+
+    await session.summarizeIdle()
+    // 归档若还在，queueEventArchive 的排空在微任务链里，此刻必已发出
+    await new Promise((r) => setTimeout(r, 10))
+    await session.close()
+
+    expect(f.calls()).toBe(1) // 只有摘要本身；停归档前这里会多出 [event-classify] 一发
   })
 
   it('summaryModel 为 null 时用主模型', async () => {

@@ -78,7 +78,7 @@ export function createAutoReflect(deps: AutoReflectDeps): (turnsSince: TurnsSinc
     const log = { ev: 'reflect_auto', folder: deps.folder, since, turns }
     if (old !== undefined) {
       // 停着的旧反思先关（关闭即归档，不丢）——同按钮的「关闭并重开」
-      const closed = await deps.tasks.close(NAME)
+      const closed = await deps.tasks.close(NAME, 'auto')
       if (!closed.ok) {
         logRun({ ...log, error: `关闭旧反思任务失败：${closed.error ?? ''}` })
         return

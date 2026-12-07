@@ -54,9 +54,10 @@ const state = (running: boolean): ToWebview => ({
   effort: 'high',
   effortOverridden: false,
   presets: [],
-  approvalOn: true,
+  attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
 })
 
 const sent = () =>

@@ -167,6 +167,51 @@ function uncoveredSteps(db: Db, seg: SegmentRow): number {
   return missing
 }
 
+/**
+ * 已关任务里还有 step 没被自己的摘要罩住的那些任务（补摘候选，session.ts
+ * backfillClosedTasks）。修复前的关闭在末轮 aborted/error 时不摘它（note
+ * task-close-aborted-tail-unsummarized），排空连续失败 3 次也会留下。
+ *
+ * 单趟三条 SQL、内存里比：逐段跑 uncoveredSteps 要按 owner 扫 summaries（没有
+ * owner 索引），某项目 255 段 2.3s；单趟冷读 366ms、热读 76ms（2026-11-27 实测）。覆盖不看 status，
+ * 与 nextSegment 同口径——在途的行也算罩住
+ */
+export function closedDebtOwners(db: Db): string[] {
+  const ranges = byOwner(
+    db.all<{ owner: string; floor: number; ceil: number }>(
+      `SELECT owner, step_floor AS floor, step_ceil AS ceil FROM segments
+       WHERE closed = 1 AND owner NOT IN ('', '${TRUNK}')`,
+    ),
+  )
+  if (ranges.size === 0) return []
+  const covers = byOwner(
+    db.all<{ owner: string; f: number; t: number }>(
+      `SELECT owner, covers_from AS f, covers_to AS t FROM summaries
+       WHERE owner IS NOT NULL AND owner <> '${TRUNK}'`,
+    ),
+  )
+  const out = new Set<string>()
+  // DISTINCT 走 messages_restore(owner, state, step_id) 覆盖索引，不回表
+  for (const s of db.all<{ owner: string; id: number }>(
+    `SELECT DISTINCT owner, step_id AS id FROM messages WHERE owner IS NOT NULL AND step_id IS NOT NULL`,
+  )) {
+    if (out.has(s.owner)) continue
+    if (!ranges.get(s.owner)?.some((g) => s.id > g.floor && s.id <= g.ceil)) continue
+    if (!covers.get(s.owner)?.some((c) => c.f <= s.id && c.t >= s.id)) out.add(s.owner)
+  }
+  return [...out]
+}
+
+function byOwner<T extends { owner: string }>(rows: T[]): Map<string, T[]> {
+  const out = new Map<string, T[]>()
+  for (const r of rows) {
+    const list = out.get(r.owner)
+    if (list) list.push(r)
+    else out.set(r.owner, [r])
+  }
+  return out
+}
+
 /** full 且已被摘要覆盖的段标 merged，返回这次合回的（主干接着拷它们） */
 export function mergeReadySegments(db: Db, folder: string): SegmentRow[] {
   const out: SegmentRow[] = []
@@ -238,12 +283,7 @@ export function closeSegments(db: Db, key: string, folder: string, name?: string
  */
 /** merged = true 跳过 closed 检查（拉段开关开的任务，行为回到 2026-11-19
  *  之前：merged 即拉）。见 manifestPullSegments */
-export function pullableSegments(
-  db: Db,
-  key: string,
-  below: number,
-  merged = false,
-): SegmentRow[] {
+export function pullableSegments(db: Db, key: string, below: number, merged = false): SegmentRow[] {
   return db.all<SegmentRow>(
     `SELECT ${COLS} FROM segments g
      WHERE g.state = 'merged' AND g.owner <> ? AND g.step_ceil <= ?
@@ -318,6 +358,9 @@ function manifestName(root: string, owner: string): string | null {
  *
  * 复制行的 owner 改成 target（进 target 的窗口账本），**出处记在 source**：
  * 不记的话渲染出来跟 target 自己的经历一模一样，模型分不清哪些是别人做的
+ *
+ * target 已有行罩住的根行跳过：补摘（releasePulls）让拉过的会话重拉这段，老的
+ * 根行早拷过、多半已被合进 target 的上层节点——再拷一份就是重叠，链从这断
  */
 export function copySegmentRoots(
   db: Db,
@@ -335,7 +378,18 @@ export function copySegmentRoots(
     seg.ceil,
   )
   const ids = new Set(rows.map((r) => r.id))
-  const roots = rows.filter((r) => r.superseded_by === null || !ids.has(r.superseded_by))
+  const held = db.all<{ f: number; t: number }>(
+    `SELECT covers_from AS f, covers_to AS t FROM summaries
+     WHERE owner IS ? AND covers_to > ? AND covers_from <= ?`,
+    rowOwner(target),
+    seg.floor,
+    seg.ceil,
+  )
+  const roots = rows.filter(
+    (r) =>
+      (r.superseded_by === null || !ids.has(r.superseded_by)) &&
+      !held.some((h) => h.f <= r.covers_from && h.t >= r.covers_to),
+  )
   const label = segmentSourceLabel(seg, folder)
   for (const r of roots) {
     const head = r.head === null || r.archive_path === null ? headOf(r.covers_from) : null
@@ -372,6 +426,18 @@ export function markPulled(db: Db, key: string, segmentId: number): void {
     key,
     segmentId,
     new Date().toISOString(),
+  )
+}
+
+/** step 所在段补了摘要（backfillClosedTasks）：清掉拉过这段的记录，让它们重拉——
+ *  copySegmentRoots 跳过已罩住的，重拉只复制新补的。主干在下一次 mergeSegments，
+ *  主任务与开了拉段的任务在各自的压缩点（进场只在压缩点） */
+export function releasePulls(db: Db, step: number): void {
+  db.run(
+    `DELETE FROM segment_pulls WHERE segment_id IN
+       (SELECT id FROM segments WHERE step_floor < ? AND step_ceil >= ?)`,
+    step,
+    step,
   )
 }
 

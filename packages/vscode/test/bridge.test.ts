@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import type {
   AgentEvent,
   ApprovalAsk,
@@ -304,6 +305,8 @@ describe('ready 握手', () => {
       },
       // 排队快照（turn-queue.ts）：webview 是无状态投影，重载/切目录后要补推
       { type: 'turnQueue', main: { paused: false, items: [] }, tasks: {} },
+      // 任务快照：空也推（2026-11-24 修复：残条防御——空列表替换 webview 旧快照）
+      { type: 'tasks', tasks: [] },
     ])
   })
 
@@ -618,7 +621,9 @@ describe('空闲摘要驱动', () => {
     expect(h.summarizeIdle).not.toHaveBeenCalled()
   })
 
-  it('**摘完一个接着排下一个**——一次空闲期不是只摘一条', async () => {
+  // 跑完不自己重排（2026-11-25 起，idle.ts）：续摘靠 kickSummary 的进展链，
+  // 下一次空闲从下一轮结束算
+  it('**摘完不自己重排**——下一轮结束才重新计时', async () => {
     const t = manualTimer()
     const h = harness({}, { setTimer: t.setTimer, delayMs: 5_000 })
     h.bridge.handle({ type: 'ready' })
@@ -628,8 +633,11 @@ describe('空闲摘要驱动', () => {
     await t.fire()
     await settle()
     expect(h.summarizeIdle).toHaveBeenCalledTimes(1)
-    expect(t.armed()).toBe(1) // 又排上了
+    expect(t.armed()).toBe(0)
 
+    h.bridge.handle({ type: 'send', text: '再问' })
+    await settle()
+    expect(t.armed()).toBe(1) // 一轮结束，重新计时
     await t.fire()
     await settle()
     expect(h.summarizeIdle).toHaveBeenCalledTimes(2)
@@ -676,6 +684,12 @@ describe('markdown 链接外开', () => {
     h.bridge.handle({ type: 'openFile', path: 'packages/core/src/events.ts' })
     h.bridge.handle({ type: 'openFile', path: '/Users/x/a/b.png' })
     expect(h.openedFiles).toEqual(['/tmp/x/packages/core/src/events.ts', '/Users/x/a/b.png'])
+  })
+
+  it('openFile：~/ 前缀展开 home（pathlink 2026-12-02 起认 ~ 起点）', () => {
+    const h = harness()
+    h.bridge.handle({ type: 'openFile', path: '~/notes/goal/a.md' })
+    expect(h.openedFiles).toEqual([`${homedir()}/notes/goal/a.md`])
   })
 
   it('openFile：打不开不炸（reject 静默）——链接化口径保守，但模型输出仍可能有形似路径的词', async () => {

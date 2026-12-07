@@ -28,6 +28,9 @@ export type FeishuAdapterDeps = {
   stateFile: string
   /** 过了身份校验的用户消息（去重、晚到判定在 hub） */
   onMessage: (m: FeishuMsg) => void
+  /** isFromUser 之外的消息（白名单群 @ 助手等）。没配个人助手 = 不认，
+   *  照旧丢弃（gateway-core.ts isFromUser 的旧语义只放宽了这一处出口） */
+  onOther?: (m: FeishuMsg) => void
   /** 卡片点击（本人+本单聊已过滤、event_id 已去重；点击即当下不判晚到） */
   onCardAction: (c: CardClick) => void
   log: (ev: Record<string, unknown>) => void
@@ -154,10 +157,15 @@ export function createFeishuAdapter(deps: FeishuAdapterDeps): FeishuAdapter {
     },
     onLine: (ev) => {
       const m = eventToMsg(ev)
-      // 身份校验（§7.1）：别人的、群里的丢弃不回话
-      if (m === null || !isFromUser(m, deps)) return
-      writeWatermark(m.at)
-      deps.onMessage(m)
+      if (m === null) return
+      // 身份校验（§7.1）：别人的、群里的丢弃不回话——群消息若来自助手
+      // 白名单则转助手管道（个人助手 §6.1，bot 在群里只收 @）
+      if (isFromUser(m, deps)) {
+        writeWatermark(m.at)
+        deps.onMessage(m)
+        return
+      }
+      deps.onOther?.(m)
     },
     onConnected: () => void catchUp(),
     connectedLine: 'feishu-websocket: connected',

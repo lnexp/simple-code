@@ -47,6 +47,19 @@ CREATE TABLE IF NOT EXISTS steps (
   unloaded   INTEGER NOT NULL DEFAULT 0
 );
 
+-- 每步 syncSearchIndex 的 indexStep 要走 COUNT(*) WHERE turn_id=?；没有这个
+-- 索引时全表扫（某项目 8.8 万步约 2ms/次，每步每个 open 段一次）。turn_id 列
+-- 从表诞生就有，与 messages(step_id) 不同，能安全放 SCHEMA——exec(SCHEMA) 先于
+-- migrate 跑也不会撞上「索引先于 ALTER 建列」。存量库靠 IF NOT EXISTS 在升级后
+-- 第一次开库时自动补建（2026-11-28 note large-db-bench-2026-11-25）
+CREATE INDEX IF NOT EXISTS steps_turn ON steps(turn_id);
+
+-- reconcileStepUnloaded（每次开库都跑）：扫全表 8.9 万行找 unloaded=0 的行
+-- ——实际只有 303 行（活跃 step），其余全是已卸载的存量。部分索引只收
+-- 活跃行，全表扫 100ms 变索引扫 303 行 0.2ms（2026-11-28 某项目 副本实测，
+-- note large-db-bench-2026-11-25）。unloaded 列表诞生就有，SCHEMA 安全
+CREATE INDEX IF NOT EXISTS steps_unloaded ON steps(id) WHERE unloaded = 0;
+
 -- messages(step_id) 的索引不放在这里：老库的 messages 表没有这列，
 -- exec(SCHEMA) 又先于 migrate 跑——这里建索引会在 ALTER 补列之前炸。
 -- 放 MIGRATIONS 里（ALTER 之后），新库老库都走得通
@@ -73,6 +86,22 @@ CREATE TABLE IF NOT EXISTS summaries (
   -- 的 state 一样是「窗口账本」，账本记在归属上而不是行的比特上
   owner         TEXT
 );
+
+-- nextSegment（每步 kickSummary 都跑）要全部已覆盖区间，含已替代行，不能窄化：
+-- 扫这个覆盖索引 9493 条约 2ms，扫表则每步 283ms（summaries 每行带 text，
+-- 2 万行 43MB）。2026-11-28 CPU profile：nextSegment 每步 ~380ms 的大头
+CREATE INDEX IF NOT EXISTS summaries_covers ON summaries(owner, covers_from, covers_to);
+
+-- inContextSummaries（每步拼上下文）：只要在场行，且 ORDER BY covers_from, level。
+-- 部分索引只收 in_context=1（主任务 49 行），表全扫 2 万行变索引定位，排序由
+-- 索引列序覆盖、省 TEMP B-TREE。2026-11-28 CPU profile：真机每步 360ms→1ms 级
+CREATE INDEX IF NOT EXISTS summaries_in_context ON summaries(owner, covers_from, level) WHERE in_context = 1;
+
+-- dropUnfinishedSummaries（每次开库都跑）：DELETE 过滤 pending/generating
+-- ——实际常态 0 行，纯空扫 2 万行 321ms。部分索引只收这两态的行（通常空），
+-- DELETE 走索引定位 0ms。status 列表诞生就有，SCHEMA 安全
+CREATE INDEX IF NOT EXISTS summaries_status ON summaries(status)
+  WHERE status IN ('pending', 'generating');
 
 -- search 的 FTS5 倒排索引（search-index.ts）。虚表 + 游标表，均可随时
 -- 删了重灌（从 steps/messages 可完全推导）——它是加速结构，不是本体
@@ -216,6 +245,7 @@ CREATE TABLE IF NOT EXISTS task_results (
 --
 -- 存锚点而不是下标：装配数组会随摘要顶替/卸载变化，下标跨轮不可靠；找不到
 -- 锚点就退回全量估算（和没有这张表时一样，安全方向）。
+-- model 列（数的是哪个模型的 token）由 MIGRATIONS 补，见那里的注释。
 CREATE TABLE IF NOT EXISTS usage_baseline (
   owner                 TEXT PRIMARY KEY,
   input_tokens          INTEGER NOT NULL,
@@ -304,6 +334,17 @@ export const MIGRATIONS = [
   // 379MB 真库实测 1.4s/次，fold 每轮 turn 结束都跑。建复合索引后 SQLite
   // 改走 messages_live + 索引定位，实测 0.005s（276 倍）
   `CREATE INDEX IF NOT EXISTS messages_restore ON messages(owner, state, step_id)`,
+  // 面板历史翻页（historyPageOnce，2026-11-28）：排序键 turn_id DESC,
+  // COALESCE(step_id,0) DESC, id DESC 原来没有任何索引能给出——live=false
+  // 首翻走 messages_restore 取出全部候选再 TEMP B-TREE 排序，某项目 8.3 万行
+  // 2.6s；fold-pick 走 messages_owner 回表 8.3 万行 2.3s。此索引按排序键全序
+  // 建，owner+state 等值段内天然有序。注意 state 必须在 turn_id 前：曾试
+  // (owner, turn_id, ...)——prune-read（每步都跑）的 turn_id IN (几千轮) 在
+  // 它上面变成几千次段扫描回表，1.9ms 退到 2.5s；state 进第二列后等值段
+  // 先收敛到几百行，全量对拍 12 条查询无退化。依赖 step_id/owner 两列的
+  // ALTER（本数组前面），所以放 MIGRATIONS 而不是 SCHEMA
+  `CREATE INDEX IF NOT EXISTS messages_timeline
+     ON messages(owner, state, turn_id, COALESCE(step_id, 0), id)`,
   // 拉段出处（2026-11-19，任务互串真机：A 拉进还开着的 B 的段，摘要改成 A
   // 名下又不标来源，A 把 B 的经历当成自己的接着答）。summaries.source =
   // 拉段复制来的行的出处标签（「任务「名」」/「主任务」），NULL = 自己的经历；
@@ -316,4 +357,10 @@ export const MIGRATIONS = [
   // 幂等，段表千行级，每次开库跑无感
   `UPDATE segments SET closed = 1
    WHERE closed = 0 AND owner <> '' AND owner IN (SELECT owner FROM segments WHERE closed = 1)`,
+  // 预算基线记模型（2026-11-30 PR #4 评审）：真实 usage 是那个模型的 tokenizer
+  // 数的，换模型后照用就失真——runlog 按估算归一，同内容 Claude 约是 GLM 的
+  // 1.47 倍，GLM 的基线给 Claude 偏低（可能撞窗口）、反过来偏高（误压缩）。
+  // 读时按 model 过滤，对不上 = 没有基线。PR #4 原版建的表没有这列，所以走
+  // ALTER；旧行 model 为 NULL，永远对不上，下一次响应就覆盖掉
+  `ALTER TABLE usage_baseline ADD COLUMN model TEXT`,
 ]

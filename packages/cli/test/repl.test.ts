@@ -670,20 +670,22 @@ describe('空闲摘要驱动', () => {
     await r.done
   })
 
-  it('空闲这条线还接着：到点调 summarizeIdle，回来自己重排', async () => {
+  it('空闲这条线还接着：等输入时排上，触发后下一轮等输入再排', async () => {
     // 空闲驱动在 §9.7 修正二之后降成兜底——step 跑完就摘，常态下空闲期
     // 已经没有债可还了。所以这条**不断言「多出一条摘要」**（那取决于有没有
-    // 积压，不稳定），只断言这条线没断：到点了会去调、调完自己重排。
+    // 积压，不稳定），只断言这条线没断：每次等输入都排上定时器。原来靠
+    // 「调完自己重排」间接证明调到了，2026-11-25 起跑完不重排（idle.ts），
+    // 「到点调 summarizeIdle、不重排」改由 core 的 idle.test 守。
     //
     // 值得单独守着，是因为断了不报错：idle.ts 记的那次事故就是 watchIdle
     // 只在 CLI 接了线，扩展上线后没人记得，摘要一次都没跑过。
     // 「摘的内容对不对」由 core 的用例负责，这里只管接线
     const r = await idleRepl()
     await send(r, '第一个问题')
-    await send(r, '第二个问题')
-
     await waitFor(() => r.timer.armed() === 1) // 前提：等输入时确实排了定时器
-    await r.timer.fire(() => r.timer.armed() === 1) // 跑完回来又排上了
+    await r.timer.fire()
+    await send(r, '第二个问题')
+    await waitFor(() => r.timer.armed() === 1) // 下一轮等输入时又排上
 
     r.input.end()
     await r.done

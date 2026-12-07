@@ -688,6 +688,58 @@ describe('健壮性', () => {
     expect(h.events.some((e) => e.type === 'tool_error' && e.message.includes('死循环'))).toBe(true)
   })
 
+  it('审批被拒的调用不计入熔断：被拒 ×2 + 批准后重发第 3 次正常执行', async () => {
+    // 2026-11-23 某项目 实单回归：起服务命令要走项目外 python 被审批拦了
+    // 两次（后台跑无人处理），用户点「我来审批，你可以继续」后模型重发
+    // 一字不差的命令——重发原文是命中同一张审批卡的唯一路径，却被「连续
+    // 3 次相同调用且结果一致」熔断。被拒的 result 是审批文案不是执行结果，
+    // 不能当「答案一样还在问」的证据
+    let executed = 0
+    const h = await drive({
+      rounds: [calls('t1'), calls('t2'), calls('t3')],
+      tools: [
+        fakeTool('bash', async () => {
+          executed++
+          if (executed <= 2)
+            return {
+              output: '审批被拒绝：要读项目外路径：/opt/py。当前无人处理审批，不是用户拒绝。',
+              exitCode: -1,
+              isError: true,
+            }
+          return { output: 'ok', exitCode: 0, isError: false }
+        }),
+      ],
+    })
+    expect(executed).toBe(3) // 第 3 次照常执行——被拒的不计数
+    const results = h.ctx.messages.filter((m) => m.role === 'tool').flatMap((m) => m.parts)
+    const outs = results.map((r) => (r as { output?: string }).output ?? '')
+    expect(outs.some((o) => o.includes('死循环'))).toBe(false)
+    expect(outs[2]?.startsWith('ok')).toBe(true) // 第 3 次成功（尾部带 bash 时间戳），无熔断无提醒
+  })
+
+  it('第 2 次完全相同调用：执行照常，result 附加一次性提醒', async () => {
+    // 熔断前的一次预警——模型在第 2 次后就有机会换路，而不是第 3 次撞熔断
+    // 才知道。第 1 次不打扰，第 3 次由 doomLoopGuard 拦（不重复提醒）
+    let executed = 0
+    const h = await drive({
+      rounds: [calls('t1'), calls('t2')],
+      tools: [
+        fakeTool('bash', async () => {
+          executed++
+          return { output: 'same', exitCode: 0, isError: false }
+        }),
+      ],
+    })
+    expect(executed).toBe(2)
+    const results = h.ctx.messages.filter((m) => m.role === 'tool').flatMap((m) => m.parts)
+    expect((results[0] as { output?: string }).output?.startsWith('same')).toBe(true) // 第 1 次无提醒（尾部带 bash 时间戳）
+    const second = (results[1] as { output?: string }).output ?? ''
+    expect(second).toContain('[SC 提示]')
+    expect(second).toContain('第 2 次发送完全相同的命令')
+    expect(second).toContain('第 3 次相同调用将被熔断')
+    expect(second.startsWith('same')).toBe(true) // 原输出在前，提醒附加在后
+  })
+
   it('同调用但结果在变（合法轮询）：不熔断，三次都执行', async () => {
     // 误杀回归：sleep+grep 同参轮询，日志每轮都在长。原判定只看调用不看
     // 结果，第 3 轮就被拦死
@@ -2370,6 +2422,30 @@ describe('上下文预算：真实 usage + 新增估算', () => {
 
       expect(m.cold.flat().length).toBeGreaterThan(0)
     })
+
+    it('拼装只取在场行：给了 inContextSummaries 就不全量读 summaries()', async () => {
+      // 大库全量读一次 40–140ms、每步拼装好几遍（2026-11-25 某项目 压测）。
+      // 退回 summaries() 渲染结果一样、测试照绿，只是悄悄变慢——所以数调用
+      let full = 0
+      const rows = [summary(0, 6)]
+      const m = spyMemory({
+        summaries: () => {
+          full++
+          return rows
+        },
+        inContextSummaries: () => rows,
+      })
+      const h = await drive({
+        messages: history(),
+        memory: m.memory,
+        rounds: [callsWith(400), says('好的')],
+      })
+
+      // 前提：拼装确实用上了摘要（塌缩了），且跑了不止一次拼装
+      expect(h.sent[0]?.messages.length).toBeLessThan(8)
+      expect(h.requests()).toBe(2)
+      expect(full).toBe(0)
+    })
   })
 })
 
@@ -3066,5 +3142,30 @@ describe('跨 turn 的预算基线（usage_baseline 恢复）', () => {
     expect(resized).toBe(original)
     // 文本不同仍要区分开，否则锚点会串到别的消息
     expect(anchorOf({ role: 'user', parts: [{ type: 'text', text: '另一条' }] })).not.toBe(original)
+  })
+
+  it('锚点找不到（跨 turn 恢复、本 turn 还没发过请求）：不用基线，等同全量估算', async () => {
+    // 锚点找不到时不知道基线覆盖到哪：曾按 covers=0 把「旧真实值 + 全量估算」
+    // 叠起来（2026-11-30 评审探针：估算 518、基线 600 → 1118 > 预算 900，误卸）。
+    // 造一段全量估算压在预算内、基线 + 估算越过预算的历史——叠加就卸，不叠加不卸
+    let n = 10
+    while (estimateMessageTokens([{ type: 'text', text: dense(n) }]) < 500) n += 5
+    const messages = history(dense(n))
+    const estimated = messages.reduce((sum, msg) => sum + estimateMessageTokens(msg.parts), 0)
+    expect(estimated).toBeLessThan(900)
+    expect(600 + estimated).toBeGreaterThan(900)
+
+    const m = spyMemory()
+    const real = usage()
+    real.inputTokens = 600
+    await drive({
+      messages,
+      memory: m.memory,
+      lastUsage: real,
+      usageAnchor: 'not-in-history',
+      rounds: [says('好的')],
+    })
+
+    expect(m.cold.flat().length).toBe(0)
   })
 })

@@ -150,8 +150,9 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
     await collect(s2.session.send('再'))
     await s2.session.close()
 
-    // 沿用的是旧四段：system prompt 与上一轮字节级同源，前缀缓存保住
-    expect(s2.seen[0]?.system).toContain('old-event')
+    // 沿用的是旧快照：system prompt 与上一轮字节级同源，前缀缓存保住。
+    // 2026-12-04 停归档：事件档案不再进 system prompt，磁盘上的新旧 event 都不进
+    expect(s2.seen[0]?.system).not.toContain('old-event')
     expect(s2.seen[0]?.system).not.toContain('new-event')
     expect(s2.seen[0]?.system).toContain('约定 v1')
     expect(s2.seen[0]?.system).not.toContain('约定 v2')
@@ -164,28 +165,36 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
     // 变了 → PrefixBrokenError。快照必须按 owner 分行，与 prefix_baseline
     // 同款——本测试钉住这个隔离
     const w = await workspace() // cacheTtlMs 默认热：主任务重建必然沿用快照
+    // 主任务快照的 notes 段要有值，隔离断言才有东西可比（事件停更后
+    // 由 note 载体承担，见 store 级断言）
+    await mkdir(join(w.dir, '.simple-code/notes'), { recursive: true })
+    await writeFile(
+      join(w.dir, '.simple-code/notes/main-note.md'),
+      '---\nname: main-note\ndescription: 主任务的笔记\n---\n正文',
+      'utf8',
+    )
     const s1 = await w.open([says('好的')])
     await collect(s1.session.send('你好'))
     await s1.session.close()
     const mainSystem = s1.seen[0]?.system
 
-    // 任务域写快照：模拟任务自己的 reloadSystem 在它的压缩点刷新四段。
-    // 磁盘四段先变（archiver 落了新事件），任务读到的是新内容
+    // 任务域写快照：模拟任务自己的 reloadSystem 在它的压缩点刷新。
+    // 磁盘段先变（用户改了 AGENTS.md），任务读到的是新内容
     await touchDisk(w.dir)
     const scope: TaskScope = { owner: 'task-regress', forkTurn: 0, inheritCeil: 0 }
     const taskStore = openStore(w.dir, { task: scope })
     taskStore.writePromptSnapshot({
       agents: '# 约定 v2',
       userAgents: null,
-      notes: null,
-      events: '- new-event',
+      notes: '- new-note',
       lessons: null,
     })
 
     // store 级隔离：两个域各读各的
     const mainStore = openStore(w.dir)
-    expect(mainStore.readPromptSnapshot()?.events).not.toContain('new-event')
-    expect(taskStore.readPromptSnapshot()?.events).toContain('new-event')
+    expect(mainStore.readPromptSnapshot()?.notes).not.toContain('new-note')
+    expect(mainStore.readPromptSnapshot()?.notes).toContain('main-note')
+    expect(taskStore.readPromptSnapshot()?.notes).toContain('new-note')
 
     // session 级回归：主任务重建后第一条请求的 system 与上一轮字节级同源
     // ——修复前这里读到任务的快照，system 变了，守卫当场炸
@@ -213,8 +222,9 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
     const evs = await collect(s2.session.send('再'))
     await s2.session.close()
 
-    // 重建没把变化带进来，压缩点把它合法地刷了进来，且守卫一次没响
-    expect(s2.seen[0]?.system).toContain('new-event')
+    // 重建没把变化带进来，压缩点把 AGENTS.md 合法地刷了进来，且守卫一次没响；
+    // event 文件（touchDisk 写的 new-event.md）不再进 system prompt
+    expect(s2.seen[0]?.system).not.toContain('new-event')
     expect(s2.seen[0]?.system).toContain('约定 v2')
     expect(evs.some((e) => e.type === 'error' && e.message.includes('前缀'))).toBe(false)
   })
@@ -223,14 +233,14 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
     const w = await workspace(1)
     const s = await w.open([says('好的'), says('好')])
     await collect(s.session.send('第一轮'))
-    expect(s.seen[0]?.system).toContain('old-event')
+    expect(s.seen[0]?.system).not.toContain('old-event')
 
     await touchDisk(w.dir)
     await new Promise((r) => setTimeout(r, 5))
 
     // TTL 1ms → isCacheStale 命中 → unloadIfNeeded 顺路 reloadSystem 重读
     await collect(s.session.send('第二轮'))
-    expect(s.seen[1]?.system).toContain('new-event')
+    expect(s.seen[1]?.system).not.toContain('new-event')
     expect(s.seen[1]?.system).toContain('约定 v2')
     await s.session.close()
 
@@ -238,8 +248,6 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
     const store = openStore(w.dir)
     const snap = store.readPromptSnapshot()
     store.close()
-    expect(snap?.events).toContain('new-event')
-    expect(snap?.events).not.toContain('old-event\n')
     expect(snap?.agents).toContain('约定 v2')
   })
 
@@ -253,11 +261,11 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
     const s2 = await w.open([says('好')])
     await collect(s2.session.send('你好'))
     await s2.session.close()
-    // 建会话时快照已落盘（old-event/v1），没发过也挡重读。注意
+    // 建会话时快照已落盘（含事件时代的旧档），没发过也挡重读。注意
     // isCacheStale 对 null 恒 false（从没响应过=没有缓存可过期）——新内容
     // 要等真的压缩点（预算超线 / 响应过再隔 TTL）才由 reloadSystem 刷新
     expect(s2.seen[0]?.system).not.toContain('new-event')
-    expect(s2.seen[0]?.system).toContain('old-event')
+    expect(s2.seen[0]?.system).not.toContain('old-event')
   })
 
   it('重载后第一请求的快照改写被豁免（2026-11-06 语义）；进程内改写走 truncation-recovery 覆盖', async () => {
@@ -282,7 +290,6 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
         agents: '# 约定 v2',
         userAgents: null,
         notes: null,
-        events: null,
         lessons: null,
       })
       const evs = await collect(s2.session.send('再'))

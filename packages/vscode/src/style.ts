@@ -671,6 +671,91 @@ ${WRAP_INDENT}
 }
 .file-chip button:hover { background: var(--vscode-inputOption-activeBackground); }
 
+/* ── 回复批阅（docs/proposals/review-selection.md；原型 .simple-code/tmp/review-ui）── */
+/* 工具条/回复框：editorWidget 风格，fixed 贴选区上方。**关闭靠 React 条件
+   渲染**——原型曾因 [hidden] 被这里的 display:flex 压住而关不掉 */
+.review-tool {
+  position: fixed; z-index: 60;
+  display: flex; align-items: center; gap: 2px; padding: 3px; font-size: 12px;
+  background: var(--vscode-editorWidget-background, var(--vscode-input-background));
+  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-input-border));
+  border-radius: 6px; box-shadow: 0 4px 14px var(--vscode-widget-shadow, rgba(0,0,0,.3));
+}
+.review-tool button {
+  display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px;
+  border: none; border-radius: 4px; background: transparent; cursor: pointer;
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground)); font: inherit;
+}
+.review-tool button:hover, .review-tool button.on { background: var(--vscode-toolbar-hoverBackground); }
+.review-tool button.ok .codicon { color: var(--vscode-charts-green); }
+.review-tool button.bad .codicon { color: var(--vscode-charts-red); }
+.review-tool button.say .codicon { color: var(--vscode-charts-yellow); }
+.review-sep { width: 1px; height: 16px; background: var(--vscode-editorWidget-border, var(--vscode-input-border)); }
+.review-kbd { color: var(--vscode-descriptionForeground); font-size: 11px; padding: 0 6px 0 2px; }
+/* 展开成回复框 */
+.review-tool.expand { flex-direction: column; align-items: stretch; width: 330px; padding: 8px; gap: 6px; }
+.review-quote {
+  color: var(--vscode-descriptionForeground); font-size: 12px; line-height: 1.5;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.review-tool textarea {
+  min-height: 52px; max-height: 140px; resize: none; overflow: auto;
+  font: inherit; font-size: 12px; line-height: 1.5; padding: 5px 8px; border-radius: 4px;
+  color: var(--vscode-input-foreground); background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border);
+}
+.review-tool textarea:focus { outline: none; border-color: var(--vscode-focusBorder); }
+.review-tool textarea.need { border-color: var(--vscode-charts-red); }
+.review-foot { display: flex; justify-content: space-between; color: var(--vscode-descriptionForeground); font-size: 11px; }
+.review-foot button {
+  height: auto; padding: 0; background: none; border: none;
+  color: var(--vscode-descriptionForeground); cursor: pointer; font-size: 11px;
+}
+.review-foot button:hover { color: var(--vscode-charts-red); background: none; }
+
+/* 气泡：与 .file-chip 同高同圆角（§3），左侧 3px 色条区分结论 */
+.review-chips { display: flex; gap: 6px; flex-wrap: wrap; padding: 4px 2px 2px; }
+.review-chip {
+  display: flex; align-items: center; gap: 6px; height: 22px; max-width: 240px;
+  padding-left: 8px; border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  border-radius: 6px; background: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+  font-size: 11.5px; cursor: pointer; position: relative; overflow: hidden;
+}
+.review-chip::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
+.review-chip.ok::before { background: var(--vscode-charts-green); }
+.review-chip.bad::before { background: var(--vscode-charts-red); }
+.review-chip.say::before { background: var(--vscode-charts-yellow); }
+.review-chip:hover { border-color: color-mix(in srgb, var(--vscode-foreground) 28%, transparent); }
+.review-chip-n { color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; }
+.review-chip-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.review-chip .codicon { color: var(--vscode-descriptionForeground); flex: none; }
+.review-chip button {
+  flex: none; width: 20px; height: 20px; margin: 0 1px 0 -2px; padding: 0;
+  border: none; border-radius: 0 5px 5px 0; background: transparent;
+  color: var(--vscode-foreground); cursor: pointer; line-height: 1; font-size: 13px;
+}
+.review-chip button:hover { background: var(--vscode-inputOption-activeBackground); }
+
+/* 原文染色：CSS Custom Highlight（§1.4）。正在批阅那段另染 rv-cur */
+::highlight(rv-ok) {
+  background-color: color-mix(in srgb, var(--vscode-charts-green) 14%, transparent);
+  text-decoration: underline 1.5px color-mix(in srgb, var(--vscode-charts-green) 75%, transparent);
+  text-underline-offset: 3px;
+}
+::highlight(rv-bad) {
+  background-color: color-mix(in srgb, var(--vscode-charts-red) 12%, transparent);
+  text-decoration: underline 1.5px color-mix(in srgb, var(--vscode-charts-red) 70%, transparent);
+  text-underline-offset: 3px;
+}
+::highlight(rv-say) {
+  background-color: color-mix(in srgb, var(--vscode-charts-yellow) 16%, transparent);
+  text-decoration: underline 1.5px color-mix(in srgb, var(--vscode-charts-yellow) 80%, transparent);
+  text-underline-offset: 3px;
+}
+::highlight(rv-cur) {
+  background-color: color-mix(in srgb, var(--vscode-focusBorder) 30%, transparent);
+}
+
 /* 输入框把底栏包在同一个框里（2026-10-29 拍板 B2）：输入和模型/深度/上下文
    是一组东西。框画在 .composer 上，textarea 自己去掉边框和底色；聚焦只认
    textarea——点底栏的下拉不算在打字，框不亮 */

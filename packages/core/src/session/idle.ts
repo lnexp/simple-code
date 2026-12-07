@@ -17,8 +17,13 @@ const defaultTimer: SetTimer = (ms, fn) => {
  * 面板是「一轮跑完了、用户还没发下一条」。两个前端在各自的空闲起点 arm，
  * 空闲被打断（敲了东西 / 发了新消息）时 disarm。
  *
- * **摘要跑完之后重新计时，接着摘下一个**——一次空闲期内不是只做一条。用户
- * 泡杯咖啡回来，攒下的几个 turn 应该都摘完了，而不是只摘掉最老那个。
+ * **一段空闲只触发一次，跑完不重新计时。** 攒下的几段照样会摘完：kickSummary
+ * 有进展（真产出了摘要）就自己 setTimeout 续下一次（session.ts）。这里原来
+ * 跑完就重新计时，没活可干也每 3 秒一圈——每圈全量读摘要表 6–7 遍，真库
+ * （主任务 8682 行、trunk 4905 行，99% 已被合并顶掉）一圈 1–2s，每个空闲会话
+ * 各转各的，扩展宿主主线程一半时间耗在空转上，切目录排在后面
+ * （2026-11-25 CPU profile，note dir-switch-lag-v3-sqlite-reads）。代价：摘要/
+ * 合并失败后不再自动重试，等该会话下一个 step 或下一轮
  *
  * 并发规则由 `session.summarizeIdle` 自己保证（同时最多一个、已经在跑的不打断），
  * 这里不判断——判断散在两处迟早对不上。**「loop 跑着就不开新的」那条已经不在了**
@@ -32,10 +37,6 @@ const defaultTimer: SetTimer = (ms, fn) => {
 export function watchIdle(session: Session, setTimer: SetTimer = defaultTimer) {
   const delay = session.config.config.memory.idleSummarizeDelayMs
   let cancel: (() => void) | null = null
-  // disarm 撤不掉已经在跑的摘要，只能让它跑完别再排下一次：代次变了就不 arm。
-  // 不挡的话会话关闭（先 disarm 再关库）后 3 秒读已关的库——2026-09-28~30
-  // exthost 里 8 次 `database is not open`；用户插话 disarm 后同样会被偷偷重新计时
-  let generation = 0
 
   const arm = () => {
     // 配 0 就是关掉这个功能。配置项本来就允许 0（schema 是 nonnegative），
@@ -44,19 +45,15 @@ export function watchIdle(session: Session, setTimer: SetTimer = defaultTimer) {
     cancel?.()
     cancel = setTimer(delay, () => {
       cancel = null
-      const gen = generation
       // 不 await：这里是定时器回调，没人接它的 promise。摘要本身永不抛异常
       // （session.ts 的注释），所以不会有未处理的 rejection
-      void session.summarizeIdle().then(() => {
-        if (gen === generation) arm() // 跑完接着摘下一个
-      })
+      void session.summarizeIdle()
     })
   }
 
   return {
     arm,
     disarm: () => {
-      generation++
       cancel?.()
       cancel = null
     },

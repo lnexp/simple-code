@@ -177,7 +177,7 @@ export function writeTypedNote(
     )
     if (est > 2100)
       // schema.ts noteBudgetTokens 默认值，改动需同步
-      return `${result}\n⚠ 渲染约 ${est} tokens，超过 note 总预算默认 2100——常驻区会截断，请当场精简（进展细节移事件档案，目标与边界保留要点）`
+      return `${result}\n⚠ 渲染约 ${est} tokens，超过 note 总预算默认 2100——常驻区会截断，请当场精简（进展节只留要点，目标与边界优先保留）`
   }
   return result
 }

@@ -74,9 +74,10 @@ const state = (running: boolean): ToWebview => ({
   effort: 'high',
   effortOverridden: false,
   presets: [],
-  approvalOn: true,
+  attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
 })
 
 const tasks = (status: 'running' | 'idle'): ToWebview => ({
@@ -93,7 +94,9 @@ const tasks = (status: 'running' | 'idle'): ToWebview => ({
       presets: [],
       imagesEnabled: false,
       contextWindow: 0,
-      approvalOn: true,
+      summaryInContext: true,
+      pullSegments: false,
+      attendance: 'attended',
     },
   ],
 })

@@ -248,6 +248,76 @@ it('拿到窗口起点后、翻到一半时各落盘一次，从旧游标往上�
   }
 })
 
+/**
+ * 2026-11-27 某项目「面板上翻很多天的消息没了」：11/10 两轮的 live 行一直挂在
+ * 消息数组最前面（已被在场 L0 顶替、模型看不到，合并迟迟没来所以没修剪），
+ * 后面是整轮卸载的 1001 轮，再后面是 11/26 的 live 行。窗口按「最后 N 个
+ * step」数，把老行也数进去，floor 落在 11/10——中间那段既不在底稿也翻不到
+ */
+it('被在场摘要遮住的老 live 行不数进窗口，floor 之上整轮卸载的轮照样翻得到', async () => {
+  const { root, config, store } = setup()
+  let live: Message[] = []
+  const step = (...more: Message[]) => {
+    store.beginStep()
+    live = [...live, ...more]
+    store.save(live)
+  }
+  const turn = () => store.beginTurn({ model: 'p/m', effort: null })
+  turn()
+  step(text('user', '问一'))
+  step(text('assistant', '答一'))
+  // 纯文本卸载恒等（run.ts 不另存原文、只标冷）：step 标已卸，live 行原样留着
+  const t1Steps = store.withTurns(live).map((l) => l.stepId)
+  store.markCold(t1Steps)
+  turn()
+  step(text('user', '问G'), text('assistant', '答G'))
+  store.pruneMessages([live.length - 2, live.length - 1])
+  live = live.slice(0, -2)
+  store.save(live)
+  turn()
+  step(text('user', '问二'))
+  step(text('assistant', '答二'))
+  turn()
+  step(text('user', '问三'))
+  step(text('assistant', '答三'))
+  store.addSummary({
+    level: 0,
+    coversFrom: Math.min(...t1Steps),
+    coversTo: Math.max(...t1Steps),
+    name: '',
+    text: '一的摘要',
+    status: 'ready',
+    inContext: true,
+    supersededBy: null,
+    head: null,
+    archivePath: null,
+  })
+  store.close()
+  const session = await getSession(root, { globalPath: config, skipLock: true })
+  try {
+    // 前提：老行确实还在消息数组里、且被在场摘要覆盖
+    const liveTexts = session.messages().map((m) => (m.parts[0] as { text: string }).text)
+    expect(liveTexts).toEqual(['问一', '答一', '问二', '答二', '问三', '答三'])
+    // 窗口 5 步：老写法数进「答一」那一步，floor 落在 T1
+    const windowed = session.historyRowsWindowed(5)
+    const rows: Awaited<ReturnType<typeof session.historyPage>>['rows'] = []
+    let cursor: number | null = windowed.floor
+    expect(cursor).not.toBeNull()
+    do {
+      const page = await session.historyPage(cursor, 1, { live: true })
+      rows.unshift(...page.rows)
+      cursor = page.next
+    } while (cursor !== null)
+    const all = [...hydrateItems(rows), ...hydrateItems(windowed.rows)]
+    const texts = (kind: string) =>
+      all.flatMap((i) => (i.kind === kind && 'text' in i ? [i.text] : []))
+    expect(texts('user')).toEqual(['问一', '问G', '问二', '问三'])
+    expect(texts('assistant')).toEqual(['答一', '答G', '答二', '答三'])
+  } finally {
+    await session.close()
+  }
+})
+
 it('任务视图窗口化端到端：底稿截最近 FOLD_RECENT_STEPS 步，task_fetchHistory 从 floor 翻出窗口外 live 行与存根原文', async () => {
   const { root, config, store: mainStore } = setup()
   mainStore.beginTurn({ model: 'p/m', effort: null })

@@ -187,12 +187,7 @@ export function ToolRow({
               <code>
                 {approval.always.kind === 'nonpath'
                   ? `${approval.always.lead} 的第 ${approval.always.from} 位参数起不是路径`
-                  : [
-                      ...approval.always.dirs.map((d) => `${d}/*`),
-                      ...(approval.always.hidden ?? []).map(
-                        (h) => `${h.write ? '写' : '读'} ${h.path}`,
-                      ),
-                    ].join('、')}
+                  : approval.always.dirs.map((d) => `${d}/*`).join('、')}
               </code>
             </div>
           )}
@@ -211,9 +206,7 @@ export function ToolRow({
                 onClick={() => onReply(approval.id, 'always', approval.folder)}
               >
                 {approval.always.kind === 'paths'
-                  ? approval.always.hidden?.length
-                    ? `始终允许这 ${approval.always.dirs.length + approval.always.hidden.length} 项`
-                    : `始终允许这 ${approval.always.dirs.length} 个目录`
+                  ? `始终允许这 ${approval.always.dirs.length} 个目录`
                   : '始终允许'}
               </button>
             )}

@@ -42,9 +42,17 @@ export type TaskManifest = {
   owner: string
   name: string
   createdAt: string
+  /** 谁开的（2026-12-01 用户拍板）：审批默认值守按它分——via=user 的任务默认
+   *  弹卡询问、via=agent 照旧按无人处理拒（tasks.ts 恢复处读）。老 manifest
+   *  没有 = 不回溯，保持拒绝 */
+  via?: 'user' | 'agent'
   /** 回调的登记者 owner（主任务 ''），完成回调回给它（task-trunk 规则 12）。只有 agent
    *  派的任务有；用户开的、老 manifest 没有 */
   parent?: string
+  /** 跨项目派发（personal-assistant-m2.md）：派它的助手目录与回执去向——
+   *  有它时完成回调不发本目录信箱，改经网关 result 送 origin.folder 的
+   *  owner 会话。老 manifest 没有 = 本地任务 */
+  origin?: { folder: string; owner: string }
   /** 完成回调：pending = 派出那一轮结束时还要回调一次；done = 已回调。老 manifest 没有 = 不回调 */
   callback?: 'pending' | 'done'
   /**
@@ -121,6 +129,10 @@ export function listTaskManifests(root: string): TaskManifest[] {
       /* 坏 manifest：跳过——不删（用户数据），不开（开不了） */
     }
   }
+  // 2026-12-01 用户拍板：按创建时间返回（同 created 比名字兜底）——任务条
+  // 顺序的唯一来源是 runs Map 插入序，reload 恢复从这里重建，不排就是文件
+  // 系统的目录序（APFS ≈ 任务名字典序），reload 前后顺序会变
+  out.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.name.localeCompare(b.name))
   return out
 }
 
@@ -140,12 +152,7 @@ export const TASK_RESULT_HEAD = '〔任务结果〕'
 
 /** 回调插进登记者上下文的原文：头一行「任务名 · 状态」，其后是派出那一轮最后
  *  一条回复，不截断——登记者看不到别人没合回的内容，不给原文就拿不到结果 */
-export const taskResultText = (
-  task: string,
-  status: string,
-  reply: string,
-  goal = false,
-): string =>
+export const taskResultText = (task: string, status: string, reply: string, goal = false): string =>
   `${TASK_RESULT_HEAD}${task} · ${status}\n${reply === '' ? '（没有回复文本）' : reply}` +
   (goal ? `\n${GOAL_AUDIT_REMINDER}` : '')
 
@@ -213,8 +220,10 @@ export function createTask(
   name: string,
   opts: {
     parent?: string
+    origin?: { folder: string; owner: string }
     awaitingFirstMessage?: boolean
     userTouched?: boolean
+    via?: 'user' | 'agent'
     goal?: boolean
   } = {},
 ): TaskManifest {
@@ -229,8 +238,10 @@ export function createTask(
       name,
       createdAt: new Date().toISOString(),
       ...(opts.parent !== undefined ? { parent: opts.parent, callback: 'pending' as const } : {}),
+      ...(opts.origin !== undefined ? { origin: opts.origin, callback: 'pending' as const } : {}),
       ...(opts.awaitingFirstMessage === true ? { awaitingFirstMessage: true as const } : {}),
       ...(opts.userTouched === true ? { userTouched: true as const } : {}),
+      ...(opts.via !== undefined ? { via: opts.via } : {}),
       ...(opts.goal === true ? { goal: true as const } : {}),
     }
     db.transaction(() => {

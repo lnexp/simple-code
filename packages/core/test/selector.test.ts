@@ -40,7 +40,8 @@ describe('候选加载', () => {
     const root = await workspace()
     for (const d of ['notes', 'events', 'lessons'])
       await mkdir(join(root, '.simple-code', d), { recursive: true })
-    // 21 条 note / 31 条 event：超过常驻索引条数，cue 时代只进最老的一条
+    // 21 条 note + 31 条 event 文件：event 已停推（2026-12-04 停归档），
+    // 磁盘旧档一个都不该进候选
     for (let i = 0; i < 21; i++)
       await writeFile(
         join(root, '.simple-code', 'notes', `n${i}.md`),
@@ -68,17 +69,14 @@ describe('候选加载', () => {
     expect(of('skill').filter((n) => n.includes('可选组件'))).toEqual([])
     expect(of('note')).toHaveLength(21)
     expect(of('note')).not.toContain('sup')
-    expect(of('event')).toHaveLength(31)
-    // 每类诞生时间旧→新：新条目落节末，前缀不动
-    expect(of('event').slice(0, 3)).toEqual(['e0', 'e1', 'e2'])
-    expect(of('event').at(-1)).toBe('e30')
+    expect(of('event')).toEqual([])
     expect(candidates.find((c) => c.name === 'env-pair')).toEqual({
       kind: 'lesson',
       name: 'env-pair',
       text: '改 env 白名单要成对改注入',
     })
   })
-  it('时间衰减：超半年的 note/lesson/event 不进候选（memory-time-decay ②）', async () => {
+  it('时间衰减：超半年的 note/lesson 不进候选（memory-time-decay ②）', async () => {
     const root = await workspace()
     for (const d of ['notes', 'events', 'lessons'])
       await mkdir(join(root, '.simple-code', d), { recursive: true })
@@ -104,12 +102,11 @@ describe('请求与解析', () => {
   const candidates: SelectorCandidate[] = [
     { kind: 'lesson', name: 'env-pair', text: '改 env 白名单要成对改注入' },
     { kind: 'note', name: 'prefix-guard', text: '只有压缩点能改写前缀' },
-    { kind: 'event', name: 'prefix-guard', text: '同名的事件档案' },
     { kind: 'skill', name: 'deploy', text: '装机' },
     { kind: 'note', name: 'extra', text: '第四条' },
   ]
 
-  it('两条消息：索引（分节，skill/event 只给名字）在前、交互在后；上一条回复只留末尾', () => {
+  it('两条消息：索引（分节，skill 只给名字）在前、交互在后；上一条回复只留末尾', () => {
     const previous = `开头不要${'x'.repeat(SELECTOR_CONTEXT_CHARS)}`
     const req = buildSelectorRequest(
       candidates,
@@ -126,7 +123,7 @@ describe('请求与解析', () => {
     const index = (req.messages[0]?.parts[0] as { text: string }).text
     const text = (req.messages[1]?.parts[0] as { text: string }).text
     expect(index).toBe(
-      '【lesson 教训】\nenv-pair — 改 env 白名单要成对改注入\n\n【note 结论】\nprefix-guard — 只有压缩点能改写前缀\nextra — 第四条\n\n【skill 技能】\ndeploy\n\n【event 事件档案】\nprefix-guard',
+      '【lesson 教训】\nenv-pair — 改 env 白名单要成对改注入\n\n【note 结论】\nprefix-guard — 只有压缩点能改写前缀\nextra — 第四条\n\n【skill 技能】\ndeploy',
     )
     expect(text.indexOf('【用户新消息】\n可以，开始实现吧')).toBeGreaterThan(
       text.indexOf('【上一条助手回复（末尾）】'),
@@ -151,8 +148,28 @@ describe('请求与解析', () => {
       'skill:deploy',
     ])
     expect(picked).toHaveLength(SELECTOR_TOP_K)
-    // 同名跨库：带了类别词就按类别认
-    expect(parseSelection('event prefix-guard', candidates)[0]?.kind).toBe('event')
+  })
+
+  it('解析：「、」连写、前置说明、粘在中文或类别标记上的名字也认（11-20~26 recall-unparsed 真实形态）', () => {
+    const shapes = [
+      '相关条目：env-pair、deploy',
+      '先查看相关经验条目。env-pair、deploy',
+      '上传链路与附件对比env-pair\ndeploy',
+    ]
+    // 前提：这些样本按空白切不出名字——否则测到的还是老路径
+    for (const s of shapes) expect(s.split(/\s+/)).not.toContain('env-pair')
+    for (const s of shapes)
+      expect(parseSelection(s, candidates).map((c) => `${c.kind}:${c.name}`)).toEqual([
+        'lesson:env-pair',
+        'skill:deploy',
+      ])
+    // 类别词粘在括号上（【note 结论】）照样消歧同名——认不出类别时同名两条都不选
+    const tagged = parseSelection('【note 结论】prefix-guard — 只有压缩点能改写前缀', candidates)
+    expect(tagged.map((c) => `${c.kind}:${c.name}`)).toEqual(['note:prefix-guard'])
+    // 句尾英文句点不算名字的一部分
+    expect(parseSelection('see extra.', candidates).map((c) => c.name)).toEqual(['extra'])
+    // 对照：名字只是更长词的一段，不认
+    expect(parseSelection('相关条目：env-pairs、deployment', candidates)).toEqual([])
   })
 
   it('关键词：剥行、中英分隔符、留空、截长——关键词撞索引名时不被当成选择', () => {
@@ -166,6 +183,13 @@ describe('请求与解析', () => {
     const { body, keywords } = parseKeywords('env-pair\n关键词: env-pair')
     expect(keywords).toEqual(['env-pair'])
     expect(parseSelection(body, candidates)).toHaveLength(1)
+    // 答复写了两遍（t8549 形态）：关键词取第一行，两行都从 body 剥掉。
+    // 对照先证明第二行留在 body 里确实会被抠成选择
+    expect(parseSelection('关键词: cc, env-pair', candidates)).toHaveLength(1)
+    const twice = parseKeywords('无\n关键词: aa, bb\n无\n关键词: cc, env-pair')
+    expect(twice.keywords).toEqual(['aa', 'bb'])
+    expect(twice.body).not.toContain('关键词')
+    expect(parseSelection(twice.body, candidates)).toEqual([])
     // 容忍**关键词**、中文冒号、顿号句尾
     expect(parseKeywords('**关键词**：部署、发布。').keywords).toEqual(['部署', '发布'])
     // 过短碎片丢、去重、截到 8

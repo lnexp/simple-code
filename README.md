@@ -223,6 +223,12 @@ VS Code 工作区挂多个文件夹时，SC 为**每个文件夹运行一条独�
 
 MCP server 配在 `~/.simple-code/mcp.json`（只认用户级，克隆来的仓库不能借配置塞可执行命令），agent 在 bash 里用 `$SIMPLE_CODE_MCP` 调用。远端 server 的 `headers` 写 `${VAR}`，只在宿主进程内展开，密钥不进 agent 的 bash 环境。
 
+## 从别的 agent 迁过来
+
+对 SC 说「把 Cursor / Claude Code 的配置迁过来」：它会把项目规则（`CLAUDE.md`、`.cursorrules`、`.cursor/rules`）合进 `AGENTS.md`，把 skill 拷进 `~/.simple-code/skills`，把 MCP 配置转写进 `~/.simple-code/mcp.json`——动手前先列清单给你确认。Codex、OpenCode 的项目规则本就是 `AGENTS.md`，直接可用。
+
+旧的聊天记录可以用本仓库的 `scripts/import-external.mjs` 导成 markdown（先在本仓库根 `pnpm install`，再到目标项目根运行；只导属于该目录的会话，只含文字），之后 agent 用 grep 查阅。
+
 ## 开发
 
 ```bash

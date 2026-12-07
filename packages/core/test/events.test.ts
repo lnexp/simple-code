@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import {
   appendProgress,
   createEvent,
-  EVENTS_INDEX_LIMIT,
   eventSection,
   eventsDir,
   listEvents,
@@ -13,7 +12,6 @@ import {
   mergeEvents,
   parseEventMeta,
   readEvent,
-  readEventsIndex,
   renameEvent,
   searchEvents,
   updateDescription,
@@ -316,29 +314,5 @@ describe('read 心跳（memory-time-decay ①，2026-10-21）', () => {
     const out = readFileSync(join(eventsDir(root), 'heartbeat-ev.md'), 'utf8')
     expect(out).toContain('lastRead:')
     expect(out).toContain('新进展')
-  })
-})
-
-describe('readEventsIndex：名称占位 + LRU 封顶', () => {
-  it('空库 null；条数内全量 name 一行一条', () => {
-    expect(readEventsIndex(root)).toBeNull()
-    createEvent(root, { name: 'a', description: '描述', firstProgress: 'p', stepRange: '1–2' })
-    expect(readEventsIndex(root)).toBe('- a')
-  })
-  it('超上限：只留最近活跃的前 30 条 + 兜底行', () => {
-    for (let i = 0; i < EVENTS_INDEX_LIMIT + 5; i++)
-      createEvent(root, {
-        name: `ev-${String(i).padStart(3, '0')}`,
-        description: 'd',
-        firstProgress: 'p',
-        stepRange: `${i}-${i}`,
-      })
-    const idx = readEventsIndex(root)!
-    const lines = idx.split('\n')
-    expect(lines).toHaveLength(EVENTS_INDEX_LIMIT + 1)
-    // 同秒创建下 updated 无区分度（秒粒度是真实边界），只验形态与条数；
-    // 「updated 降序」由 loadEvents 的排序职责保证
-    expect(lines[0]).toMatch(/^- ev-\d{3}$/)
-    expect(lines.at(-1)).toBe('- ……另有 5 条较早事件（"$SIMPLE_CODE_EVENT" list --all 全量）')
   })
 })

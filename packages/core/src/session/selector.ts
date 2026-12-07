@@ -1,6 +1,6 @@
 /**
  * recall 选择器（docs/proposals/recall-llm-selector.md）：把 lesson/note/
- * skill/event 的索引行和本轮交互交给副模型，让它挑「动手前该先读」的几条。
+ * 技能与笔记的索引行和本轮交互交给副模型，让它挑「动手前该先读」的几条。
  * 纯函数 + 读文件；发请求、落库、注入时机在 session.ts / run.ts。
  *
  * ## 为什么不是 n-gram
@@ -17,14 +17,13 @@
  */
 import type { Message, Request } from '../llm/types.ts'
 import { decayCutoff } from '../tools/decay.ts'
-import { eventSignal, loadEvents } from '../tools/events.ts'
 import { type NoteFile, scanNoteFiles } from '../tools/note-files.ts'
 import { noteFileSignal } from '../tools/note-library.ts'
 import { listSkills } from '../tools/skill.ts'
 import { noteEligible } from './note-budget.ts'
 
 export type SelectorCandidate = {
-  kind: 'lesson' | 'note' | 'principle' | 'goal' | 'wiki' | 'skill' | 'event'
+  kind: 'lesson' | 'note' | 'principle' | 'goal' | 'wiki' | 'skill'
   name: string
   text: string
 }
@@ -103,12 +102,12 @@ export function readInContext(messages: Message[], root: string): Set<string> {
 }
 
 /**
- * 四库全量，**常驻的也算**（2026-10-12 拍板②）：t16757 的教训名字本来就
+ * 三库全量，**常驻的也算**（2026-10-12 拍板②）：t16757 的教训名字本来就
  * 在常驻清单里，没被查是因为列着没人看——动手时刻点名提醒，常驻行同样有用。
  * 作废的 note 不进：选中它等于把被推翻的结论递回来
  *
  * 每类内按**诞生时间旧→新**：新条目落在本节末尾，前面的字节不动（副模型
- * 前缀缓存）。不用 note 的 LRU / event 的 updated 序——读一次就挪位置
+ * 前缀缓存）。不用 note 的 LRU——读一次就挪位置
  */
 export function loadSelectorCandidates(root: string): SelectorCandidate[] {
   const out: SelectorCandidate[] = []
@@ -136,11 +135,6 @@ export function loadSelectorCandidates(root: string): SelectorCandidate[] {
     const m = line.match(/^(\S+) {2}\[(?:项目|用户)\] {2}(.*)$/)
     if (m) out.push({ kind: 'skill', name: m[1]!, text: m[2]! })
   }
-  for (const c of loadEvents(root).sort(byCreated)) {
-    const esig = eventSignal(c)
-    if (esig !== null && esig < decayCutoff()) continue
-    out.push({ kind: 'event', name: c.name, text: c.description })
-  }
   return out
 }
 
@@ -150,7 +144,6 @@ const SELECTOR_SYSTEM = `你是经验库的检索选择器。第一条消息是�
 - 【principle 原则】判断依据与适用条件，已生效
 - 【goal 目标】正在推进或仍有效的目标，查依据不等于切换当前目标
 - 【skill 技能】每行只有名字：某类操作的做法手册
-- 【event 事件档案】每行只有名字：之前某件事的经过
 第二条消息是对话的最新交互（上一条助手回复的末尾 + 用户的新消息）。
 
 任务：挑出与助手接下来要做的事可能相关的条目，最多 ${SELECTOR_TOP_K} 条。没有相关的就只输出一个字「无」。
@@ -167,12 +160,11 @@ const SECTION_HEAD = {
   lesson: '【lesson 教训】',
   note: '【note 结论】',
   skill: '【skill 技能】',
-  event: '【event 事件档案】',
 } as const
 
 /**
  * 两条 user 消息：索引一条（跨轮稳定前缀，走副模型的 prompt cache）、交互
- * 一条（每轮只有它变）。索引分节，lesson/note 带描述，skill/event 只给名字
+ * 一条（每轮只有它变）。索引分节，lesson/note 带描述，skill 只给名字
  * ——2026-10-12 同 30 轮评测：输入 38.7k→16.2k 字，skill 噪声消失
  * （notes/recall-llm-selector-pending）
  */
@@ -181,14 +173,12 @@ export function buildSelectorRequest(
   query: { user: string; previous: string },
   base: Omit<Request, 'messages' | 'system' | 'tools'>,
 ): Request {
-  const index = (['lesson', 'note', 'principle', 'goal', 'wiki', 'skill', 'event'] as const)
+  const index = (['lesson', 'note', 'principle', 'goal', 'wiki', 'skill'] as const)
     .map((kind) => {
       const lines = candidates
         .filter((c) => c.kind === kind)
         .map((c) =>
-          kind !== 'skill' && kind !== 'event'
-            ? `${c.name} — ${c.text.replace(/\s+/g, ' ').trim()}`
-            : c.name,
+          kind !== 'skill' ? `${c.name} — ${c.text.replace(/\s+/g, ' ').trim()}` : c.name,
         )
       return lines.length === 0 ? '' : `${SECTION_HEAD[kind]}\n${lines.join('\n')}`
     })
@@ -219,8 +209,15 @@ export function buildSelectorRequest(
 /**
  * 模型返回 → 候选。只认索引里真有的名字（编造的丢掉），按出现顺序去重、
  * 截到 K 条。模型不总是听话：容忍列表符号/编号/反引号和顺手带上的类别词，
- * 不容忍改写名字——名字是 read 的入口，错一个字就读不到
+ * 不容忍改写名字——名字是 read 的入口，错一个字就读不到。
+ *
+ * 空白切出的词之外，再从词里抠出名字字符的连续段：模型常把名字用「、」连写
+ * （a、b、c）、前置「相关条目：」、或直接粘在中文上（对比client-repo-location），
+ * 只按空白切一个都认不出、整轮零推送——2026-11-20~26 recall-unparsed 106 条里
+ * 18 条是这种。名字字符取 [A-Za-z0-9._-]：当时三项目 1004 个条目名全在其中；
+ * 名字本身含别的字符时，整词匹配那条路照旧
  */
+const NAME_RUN = /[A-Za-z0-9._-]+/g
 export function parseSelection(raw: string, candidates: SelectorCandidate[]): SelectorCandidate[] {
   const out: SelectorCandidate[] = []
   for (const line of raw.split('\n')) {
@@ -229,8 +226,12 @@ export function parseSelection(raw: string, candidates: SelectorCandidate[]): Se
       .replace(/^\s*(?:[-•]|\d+[.、)])\s*/, '')
       .trim()
       .split(/\s+/)
-    const kindWord = words.find((w) => w in SECTION_HEAD)
-    for (const word of words) {
+    const tokens = words.flatMap((w) => [
+      w,
+      ...(w.match(NAME_RUN) ?? []).map((r) => r.replace(/^\.+|\.+$/g, '')),
+    ])
+    const kindWord = tokens.find((w) => w in SECTION_HEAD)
+    for (const word of tokens) {
       const hit =
         candidates.find((c) => c.name === word && c.kind === kindWord) ??
         (candidates.filter((c) => c.name === word).length === 1
@@ -252,8 +253,12 @@ export function renderSelection(picked: SelectorCandidate[]): string[] {
 }
 
 /** 解析「关键词:」行。body 是剥掉该行后的剩余——关键词可能恰好等于某个
- *  索引名字（如 PrefixBrokenError），不剥掉会混进 parseSelection 被当成选择 */
+ *  索引名字（如 PrefixBrokenError），不剥掉会混进 parseSelection 被当成选择。
+ *  关键词取第一行，body 剥**所有**关键词行：模型偶尔把整段答复写两遍
+ *  （recall-unparsed t8549/t22074「无\n关键词:…\n无\n关键词:…」），第二行
+ *  留在 body 里，parseSelection 抠名字时会把它当成选择 */
 const KEYWORD_LINE = /^[ \t>*-]*(?:\*\*)?(?:关键词|keywords?)(?:\*\*)?[ \t]*[:：][ \t]*(.*)$/im
+const KEYWORD_LINES = new RegExp(KEYWORD_LINE.source, 'gim')
 export function parseKeywords(raw: string): { body: string; keywords: string[] } {
   const m = raw.match(KEYWORD_LINE)
   if (m === null) return { body: raw, keywords: [] }
@@ -261,5 +266,5 @@ export function parseKeywords(raw: string): { body: string; keywords: string[] }
     .split(/[,，、;；]+/)
     .map((k) => k.trim().replace(/[。."'，]+$/, ''))
     .filter((k) => k.length >= 2 && k.length <= 40)
-  return { body: raw.replace(m[0], ''), keywords: [...new Set(keywords)].slice(0, 8) }
+  return { body: raw.replace(KEYWORD_LINES, ''), keywords: [...new Set(keywords)].slice(0, 8) }
 }

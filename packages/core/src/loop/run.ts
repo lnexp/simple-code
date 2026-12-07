@@ -238,8 +238,11 @@ export type MemoryDeps = {
    */
   /** 启用该 step 的 L0 摘要。head 和归档路径由 store 自己从库里取（见 headOfStep） */
   activateSummary: (stepId: number) => boolean
-  /** 已生效（`inContext`）的摘要。发请求前拼装要用 */
+  /** 可见的全部摘要行（含离场的、已被替代的）。进场判定要用离场的 ready 行 */
   summaries: () => Summary[]
+  /** 只取在场行，拼装用（大库每步省掉几次全表读）。没传 = 回落 summaries()
+   *  （测试替身）——拼装自己按 inContext 过滤，两者渲染结果一样 */
+  inContextSummaries?: () => Summary[]
   /** recall 线索行（cue.ts）：turn → 成品行。装配渲染的唯一数据源，
    *  落库在 send 入口、算一次冻结——在这里现算会破前缀（重装配字节要一致） */
   cues: () => ReadonlyMap<number, readonly string[]>
@@ -459,7 +462,17 @@ export async function* run(ctx: LoopContext): AsyncIterable<AgentEvent> {
       }
       return
     }
-    logRun({ ev: 'error', folder: ctx.deps.root, message: String(error), retryable: false })
+    logRun({
+      ev: 'error',
+      folder: ctx.deps.root,
+      message: String(error),
+      retryable: false,
+      // 观测（2026-11-28，Windows 真机 RangeError）：原记 String(error) 把栈丢了，
+      // 「Maximum call stack size exceeded」只有一行没法定位。截前 12 帧，够看调用链
+      ...(error instanceof Error && error.stack
+        ? { stack: error.stack.split('\n').slice(0, 12).join('\n') }
+        : {}),
+    })
     // fd 压力观测（2026-11-04，南夷非日志）：EBADF/EMFILE/流错误同窗连环，
     // 指向进程 fd 峰值。出错瞬间数一次 /dev/fd——下次日志看曲线是持续
     // 爬升（泄漏）还是锯齿摸顶（峰值）。fd 耗尽时 readdir 自身也会失败，
@@ -585,6 +598,15 @@ function nowStamp(): string {
   const hh = String(d.getHours()).padStart(2, '0')
   const mm = String(d.getMinutes()).padStart(2, '0')
   return `${hh}:${mm}`
+}
+
+/**
+ * 剥机制附加物再比较：bash 尾部时间戳（nowStamp，t20908）与第 2 次提醒段
+ * ——它们不是模型可见的真实结果差异（跨分钟的时间戳、每次都有的提醒），
+ * 不剥的话「结果一致」会被它们断链，熔断数不满 3。
+ */
+function stripMechTail(s: string): string {
+  return (s.split('\n\n[SC 提示]')[0] ?? s).replace(/\n〔\d{2}:\d{2}〕$/, '')
 }
 
 /**
@@ -777,6 +799,9 @@ async function* runStep(ctx: LoopContext): AsyncIterable<AgentEvent> {
     // 这次请求的模型——原来只能靠同 pid+folder 前一条 llm 行配对
     model: ctx.deps.request.model,
     folder: ctx.deps.root,
+    // 本会话的 owner（主任务 ''，任务 task-xxx）——按任务统计 token 的口径
+    //（personal-assistant-m2.md §8）。session 侧总传；测试不传则字段缺省
+    ...(ctx.deps.owner !== undefined ? { owner: ctx.deps.owner } : {}),
     input: acc.usage.inputTokens,
     cacheRead: acc.usage.cacheReadInputTokens,
     cacheWrite: acc.usage.cacheCreationInputTokens,
@@ -1098,7 +1123,10 @@ function assembleHistory(ctx: LoopContext): Message[] {
   // 走 summaries.length === 0 的既有分支——它同样过 assembleContext（cue
   // 贴装在那里），planContext 恒等映射后上下文就是纯 live 消息
   const lean = memory.summaryInContext?.() === false
-  const summaries = lean ? [] : memory.summaries()
+  // 只取在场行：下面各处（planContext / hotSummaryIds）本来就只看 inContext。
+  // 有摘要但一条都不在场时会走下面的空分支，渲染与带离场行走下半段一致
+  // （planContext 的 active 同样为空）
+  const summaries = lean ? [] : (memory.inContextSummaries?.() ?? memory.summaries())
   // 空 summaries 也走 assembleContext（传空摘要）：planContext 在无摘要时
   // 是恒等映射，但 cue 贴装只有它做——提前 return 原样消息的话，新会话
   // （还没有任何摘要、cue 最该工作的时刻）永远看不到线索行
@@ -1667,21 +1695,6 @@ function floorStartIndex(live: LiveMessage[], limit: number): number {
 const estimateAll = (messages: Message[]): number =>
   messages.reduce((sum, msg) => sum + estimateMessageTokens(msg.parts), 0)
 
-/**
- * 这一轮大概要发出去多少输入 token。真实 usage 打底，新增部分估算。
- *
- * **量的是拼装后那份，不是 `ctx.messages`**——和 `regionSizes` 同源（那边
- * 也是量 `assembleForRequest` 的结果）。摘要顶替之后两者差得很远：被覆盖的
- * live 消息整条不进请求，却一直躺在内存历史里。照着内存历史算的话，那些
- * 根本没发出去的消息全被计进用量，虚高到误触发归档——实测 542,938 字符的
- * live 消息全部落在生效摘要的覆盖范围内，把 126k 的真实上下文顶过 238,000
- * 的预算。
- *
- * 5b63f04 修的是同一个坑的另外半边（基线下标一度记成拼装后数组的长度）。
- * 那次只把基线摆正，遍历范围仍照着内存历史走，于是虚高从「每轮都触发」
- * 缓解成「攒够摘要就触发一次」，看着像修好了。**两处必须同一个坐标系**：
- * 下面 `sinceIndex` 传的是拼装后数组的长度，见 `usageCoversUpTo` 的注释。
- */
 /** 消息指纹用的投影：图片内容会因发送时缩放而变化（库里存原图），
  *  不归一化的话含图会话跨 turn 永远匹配不上锚点，等于没有基线。
  *  resize 不改图片数量与消息结构，所以只抹掉内容、保留形态 */
@@ -1709,18 +1722,39 @@ function indexAfterAnchor(messages: Message[], anchor: string): number {
   return 0
 }
 
+/**
+ * 这一轮大概要发出去多少输入 token。真实 usage 打底，新增部分估算。
+ *
+ * **量的是拼装后那份，不是 `ctx.messages`**——和 `regionSizes` 同源（那边
+ * 也是量 `assembleForRequest` 的结果）。摘要顶替之后两者差得很远：被覆盖的
+ * live 消息整条不进请求，却一直躺在内存历史里。照着内存历史算的话，那些
+ * 根本没发出去的消息全被计进用量，虚高到误触发归档——实测 542,938 字符的
+ * live 消息全部落在生效摘要的覆盖范围内，把 126k 的真实上下文顶过 238,000
+ * 的预算。
+ *
+ * 5b63f04 修的是同一个坑的另外半边（基线下标一度记成拼装后数组的长度）。
+ * 那次只把基线摆正，遍历范围仍照着内存历史走，于是虚高从「每轮都触发」
+ * 缓解成「攒够摘要就触发一次」，看着像修好了。**两处必须同一个坐标系**：
+ * 下面 `sinceIndex` 传的是拼装后数组的长度，见 `usageCoversUpTo` 的注释。
+ */
 const currentUsage = (ctx: LoopContext): number => {
   const assembled = assembleForRequest(ctx)
   // 基线覆盖到哪：优先按锚点定位（跨 turn 恢复的基线只有锚点，没有可信
-  // 下标——装配数组会随摘要顶替/卸载变化）。锚点找不到 = 这段历史已被
-  // 改写，退回全量估算；再不行用同一 turn 里记下的精确下标
+  // 下标——装配数组会随摘要顶替/卸载变化）；锚点找不到用同一 turn 里记下
+  // 的精确下标
   let covers = ctx.usageCoversUpTo ?? 0
+  let baseline = ctx.lastUsage ?? null
   if (ctx.usageAnchor !== undefined) {
     const found = indexAfterAnchor(assembled, ctx.usageAnchor)
     if (found > 0) covers = found
+    // 锚点找不到、本 turn 也没记过下标 = 跨 turn 恢复的基线对不上这段历史，
+    // 不知道它覆盖到哪，**整个不用**，退回全量估算。曾按 covers=0 照用，
+    // 算出的是「旧真实值 + 全量估算」叠加（2026-11-30 PR #4 评审，测试见
+    // run.test.ts「锚点找不到」）
+    else if (ctx.usageCoversUpTo === undefined) baseline = null
   }
-  const usage = contextUsage(assembled, ctx.lastUsage ?? null, covers)
-  if (ctx.lastUsage === undefined) return usage
+  const usage = contextUsage(assembled, baseline, covers)
+  if (baseline === null) return usage
   return Math.max(0, usage - (ctx.lastUsageExcludedInputTokens ?? 0))
 }
 
@@ -1776,10 +1810,10 @@ async function* executeTools(ctx: LoopContext, calls: ToolCallPart[]): AsyncIter
     // 评测轮询被熔断后界面/模型两头都误读）。改成 isError 的 result：
     // 模型看得到熔断原因和出路，turn 也不整段报废
     const doom = doomLoopGuard(ctx, call, calls)
-    if (doom !== null) {
+    if (doom.doom !== null) {
       ctx.doomed = true
-      results.push({ type: 'tool_result', toolCallId: call.id, output: doom, isError: true })
-      yield { type: 'tool_error', id: call.id, message: doom }
+      results.push({ type: 'tool_result', toolCallId: call.id, output: doom.doom, isError: true })
+      yield { type: 'tool_error', id: call.id, message: doom.doom }
       continue
     }
     if (ctx.doomed) {
@@ -1793,6 +1827,15 @@ async function* executeTools(ctx: LoopContext, calls: ToolCallPart[]): AsyncIter
 
     yield { type: 'tool_call', id: call.id, name: call.name, input: call.input }
     const [result, agentEv] = await runOne(ctx, call)
+    // 第 2 次完全相同调用：熔断前的一次提醒——模型在第 2 次后就有机会
+    // 换路，而不是第 3 次撞熔断才知道（2026-11-23 某项目 实单：被拒×2 +
+    // 批准后重发直接熔断，模型没有觉察机会）。只在恰好第 2 次发，第 3 次
+    // 由 doomLoopGuard 拦，不重复打扰
+    if (doom.repeats === 2) {
+      result.output +=
+        '\n\n[SC 提示] 这是第 2 次发送完全相同的命令。第 3 次相同调用将被熔断；' +
+        '如果重试不能改变结果，请改用其他方法或直接汇报结论。'
+    }
     results.push(result)
     yield agentEv
     // 登记簿有变化才发（drain 内部判断）；全量快照，宿主整包替换列表
@@ -1821,6 +1864,9 @@ const DOOM_LOOP_THRESHOLD = 3
  *    三遍、答案一模一样还在问」。
  * 2. 批内 3 连发完全相同的 call：result 还没出来没法比，但同批连发同一条
  *    命令没有合法场景（轮询是隔轮的），直接拦。
+ * 3. 审批被拒的调用没有真实执行结果，不计数不断链——「被拒 → 用户批准 →
+ *    重发原文」是唯一正确的审批重试路径（重发一字不差才能命中同一张
+ *    审批卡），不能被误判成死循环（2026-11-23 某项目 实单）。
  *
  * 我们的审批（docs/proposals/approval.md）
  * 按命令内容判定，判不了「重复」这种时序模式，所以这里仍是直接熔断本
@@ -1831,13 +1877,14 @@ function doomLoopGuard(
   ctx: LoopContext,
   call: ToolCallPart,
   batch: readonly ToolCallPart[],
-): string | null {
+): { doom: string | null; repeats: number } {
   const sameKey = (c: ToolCallPart): string => `${c.name} ${JSON.stringify(c.input)}`
   const key = sameKey(call)
   const message =
     `连续 ${DOOM_LOOP_THRESHOLD} 次完全相同的 ${call.name} 调用且结果一致，疑似死循环，已熔断。` +
     '如果这是合法的重复操作（比如轮询等待），换一下参数或改用带条件的等待后重发。'
-  if (batch.filter((c) => sameKey(c) === key).length >= DOOM_LOOP_THRESHOLD) return message
+  if (batch.filter((c) => sameKey(c) === key).length >= DOOM_LOOP_THRESHOLD)
+    return { doom: message, repeats: DOOM_LOOP_THRESHOLD }
 
   // 历史 (call, result) 配对：toolCallId → output。从后往前数尾部连续段，
   // 中间隔了不同调用或**不同结果**就断——轮询每轮结果在变，永远数不满
@@ -1845,7 +1892,7 @@ function doomLoopGuard(
   for (const m of ctx.messages) {
     if (m?.role !== 'tool') continue
     for (const p of m.parts) {
-      if (p.type === 'tool_result') outputs.set(p.toolCallId, p.output)
+      if (p.type === 'tool_result') outputs.set(p.toolCallId, stripMechTail(p.output))
     }
   }
   let run = 0
@@ -1859,21 +1906,30 @@ function doomLoopGuard(
     for (let j = parts.length - 1; j >= 0; j--) {
       const p = parts[j]
       if (!p) continue
-      if (sameKey(p) !== key) return null
+      if (sameKey(p) !== key)
+        return { doom: run >= DOOM_LOOP_THRESHOLD ? message : null, repeats: run }
       // 本批还没执行的 call 没有 result：计入但免比较（原语义是第 3 次
       // 执行前拦下，不是放满 3 次后拦第 4 次）
       const out = outputs.get(p.id)
+      // 审批被拒的调用没有真实执行结果，不能当「答案一样还在问」的证据
+      // （2026-11-23 某项目 实单：被拒 ×2 + 用户批准后重发同命令撞熔断——
+      // 重发一字不差才能命中同一张审批卡，这个路径必须放行）。跳过：不
+      // 计数、不断链、不更新 lastOut
+      if (out !== undefined && out.startsWith('审批被拒绝')) continue
       if (out === undefined) {
         run++
         continue
       }
-      if (lastOut !== undefined && out !== lastOut) return null
+      if (lastOut !== undefined && out !== lastOut)
+        return { doom: run >= DOOM_LOOP_THRESHOLD ? message : null, repeats: run }
       lastOut = out
       run++
-      if (run >= DOOM_LOOP_THRESHOLD) return message
+      if (run >= DOOM_LOOP_THRESHOLD) {
+        return { doom: message, repeats: run }
+      }
     }
   }
-  return null
+  return { doom: null, repeats: run }
 }
 
 /**

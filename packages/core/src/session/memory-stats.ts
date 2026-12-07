@@ -70,7 +70,7 @@ export function computeMemoryStats(
 const countSkills = (dir: string): number => {
   if (!existsSync(dir)) return 0
   return readdirSync(dir, { withFileTypes: true }).filter(
-    (d) => d.isDirectory() && existsSync(join(dir, d.name, 'SKILL.md')),
+    (d) => (d.isDirectory() || d.isSymbolicLink()) && existsSync(join(dir, d.name, 'SKILL.md')),
   ).length
 }
 

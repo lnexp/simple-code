@@ -5,8 +5,14 @@
  *
  * 识别口径偏保守：**末段必须带扩展名**——目录路径不链接（vscode.open
  * 一个目录会弹新窗口，惊吓大于价值），没扩展名的引用（/etc/hosts 以外
- * 的裸目录）靠复制路径解决。~ 开头不识别（宿主侧展开的麻烦换不来多少
- * 命中，agent 输出的路径以绝对/项目内相对为主）。
+ * 的裸目录）靠复制路径解决。~/ 起点识别（2026-12-02 补——此前整段
+ * 不识别，用户贴 ~/Code/.../xxx.md 点不开的实案）；展开在宿主侧 bridge
+ * 的 openFile，识别侧只发原文。
+ *
+ * 目录（2026-12-02 补）：**以 / 结尾**才算——无尾斜杠的 a/b/c 与 and/or
+ * 之类分不开，尾斜杠是作者明示。点击不走 vscode.open（对目录会弹新窗口），
+ * 宿主 panel.ts 的 openFile 对目录改走 openExternal，交系统文件管理器
+ * （mac = Finder）。识别侧不 stat，目录/文件的分流在宿主。
  *
  * 两条消费路径：React 受控渲染（user 行的 PathText）和 markdown 管线
  * （DOM walk，App.tsx/markdown.ts），识别逻辑只此一份。
@@ -16,7 +22,7 @@
  * 路径字素：文件名里合法、又不至于吞掉空格的那组字符。
  *
  * **含 CJK（\u4e00-\u9fff）**：中文文件名是真实现象（本仓库外的项目里
- * 「限制型query修复方案_讨论稿.md」这种名字点不开链接，排查于 2026-09-11）。
+ * 「检索优化方案_讨论稿.md」这种名字点不开链接，排查于 2026-09-11）。
  * 不含的话 `\w` 在「限」处断链，整条路径退化成纯文本。
  *
  * **但两头必须是 ASCII**（`CA`）：CJK 一旦可以出现在路径开头，中文句子
@@ -38,8 +44,17 @@ const EXT = `${CH}*\\.${CA}{1,9}`
 /** 尾部行号：grep -n / 编译报错的标准输出形态 path:line。capture 1 = 行号 */
 const LN = '(?::(\\d+)(?![\\w.]))?'
 const ABS_RE = new RegExp(`/(?:${CH}+/)+${EXT}${LN}`, 'g')
+/** ~/ home 相对（2026-12-02 补）：~ 后必须紧跟 /，npm semver（~1.2.3）、
+ * 裸 ~ 不中；~ 的前边界仍走 isEdge（词中 abc~/、URL 内脏 /~/ 都拒） */
+const TILDE_RE = new RegExp(`~/(?:${CH}+/)+${EXT}${LN}`, 'g')
 /** 相对路径首段以 ASCII 起：粘头的「修改」类中文由回溯切掉 */
 const REL_RE = new RegExp(`${CA}${CH}*/(?:${CH}+/)*${EXT}${LN}`, 'g')
+/** 目录形态：同文件路径的字素与起点规则，末尾是 / 而不是扩展名。
+ * 段数下限防正文里的 src/、/api/ 这类单段（误报面大）：绝对/相对至少两段，
+ * ~/ 一段就够（~ 本身已是强信号）。没有 LN 捕获组（目录无行号） */
+const ABS_DIR_RE = new RegExp(`/(?:${CH}+/){2,}`, 'g')
+const TILDE_DIR_RE = new RegExp(`~/(?:${CH}+/)+`, 'g')
+const REL_DIR_RE = new RegExp(`${CA}${CH}*/(?:${CH}+/)+`, 'g')
 
 /** 前一个字符得是「词外」的：行首/空白/标点/CJK。'/' 单独拒绝——那是 URL
  * 的内脏。CJK 在边界里是安全的：汉字不属于路径字素，正则天然从它后面起
@@ -57,13 +72,19 @@ export interface PathToken {
   readonly line?: number
 }
 
-/** 找出 text 里所有可链接化的路径片段。两套正则各扫一遍，区间重叠时留先出现的。
+/** 找出 text 里所有可链接化的路径片段。文件三套、目录三套正则各扫一遍
+ * （文件在前），区间重叠时留先出现的。目录正则贪婪吃到 packages/core/src/
+ * 后若紧跟 events.ts，右边界检查会拒掉——文件路径整条走文件正则，不被目录截走。
  * mode 'abs'（代码块专用）：只认绝对路径——块内是「原文」语义，相对形态
  * 的误报面大（版本号 3.14.0、import 段、URL 内脏）；绝对路径（/Users/…
- * 报错栈、ls 输出）几乎都是真目标 */
+ * 报错栈、ls 输出）几乎都是真目标。~/ 展开即绝对，同属 abs 档 */
 export function findPathTokens(text: string, mode: 'all' | 'abs' = 'all'): PathToken[] {
   const hits: PathToken[] = []
-  for (const re of mode === 'abs' ? [ABS_RE] : [ABS_RE, REL_RE]) {
+  const res =
+    mode === 'abs'
+      ? [ABS_RE, TILDE_RE, ABS_DIR_RE, TILDE_DIR_RE]
+      : [ABS_RE, TILDE_RE, REL_RE, ABS_DIR_RE, TILDE_DIR_RE, REL_DIR_RE]
+  for (const re of res) {
     re.lastIndex = 0
     let m = re.exec(text)
     while (m !== null) {

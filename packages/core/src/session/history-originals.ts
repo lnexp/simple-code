@@ -1,6 +1,37 @@
 import type { Message } from '../llm/types.ts'
-import type { LiveMessage } from '../loop/assemble.ts'
+import type { LiveMessage, Summary } from '../loop/assemble.ts'
 import type { Db } from './db.ts'
+
+/**
+ * 面板底稿的窗口：从最新往前取最多 n 个 step，碰到被在场摘要遮住的 step 就停。
+ * 起点（floor）= 返回的第一个 step，更早的（含被遮住的 live 行）交给 historyPage 往上翻。
+ *
+ * 被遮住的 live 行模型看不到（assemble.ts planContext 用摘要顶替），要等所属
+ * 摘要合并后才被修剪，合并不来就一直挂在消息数组最前面。把它们数进窗口，
+ * floor 就落到它们那里，floor 与最近行之间整轮卸载的历史既不在底稿、也不在
+ * 从 floor 往上的翻页里（2026-11-27 某项目：11/10 的 19 个 step 夹在 11/26 的
+ * 行前面，面板上翻直接从 11/26 跳到 11/10，中间 1001 轮不见）。
+ * 遇到就停而不是跳过：跳过的话夹在窗口中段的遮住行既不在底稿也翻不到
+ */
+export function recentVisibleWindow(
+  live: LiveMessage[],
+  inContext: readonly Summary[],
+  n: number,
+): LiveMessage[] {
+  const covered = (stepId: number) =>
+    inContext.some((s) => s.coversFrom <= stepId && stepId <= s.coversTo)
+  let start = live.length
+  let steps = 0
+  for (let i = live.length - 1; i >= 0; i--) {
+    const stepId = live[i]?.stepId ?? 0
+    if (stepId !== live[i + 1]?.stepId) {
+      if (steps === n || covered(stepId)) break
+      steps++
+    }
+    start = i
+  }
+  return live.slice(start)
+}
 
 /** UI 使用原文，模型继续使用 live 存根；不改消息、不改库。
  * CX tui/chatwidget/replay.rs 同样从历史 item 回放 UI，而非压缩后请求。

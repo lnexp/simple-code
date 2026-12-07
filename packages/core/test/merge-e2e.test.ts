@@ -536,6 +536,8 @@ describe('合并端到端', () => {
     // llm_usage，但带 tag、没有 estimated（2026-10-14）
     const usage = calls.filter((c) => c.ev === 'llm_usage' && c.tag === undefined)
     expect(usage.length).toBeGreaterThanOrEqual(7)
+    // owner 必带（M2 §8：按任务统计 token 的口径，主任务 = ''）
+    expect(usage.every((c) => c.owner === '')).toBe(true)
     expect(usage.every((c) => typeof c.input === 'number' && typeof c.cacheRead === 'number')).toBe(
       true,
     )

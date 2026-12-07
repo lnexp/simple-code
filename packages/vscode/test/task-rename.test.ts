@@ -70,6 +70,7 @@ const tasksMsg = (folder: string, names: string[]): ToWebview => ({
     presets: [],
     imagesEnabled: false,
     contextWindow: 0,
+    pullSegments: false,
     attendance: 'attended' as const,
     summaryInContext: true,
   })),

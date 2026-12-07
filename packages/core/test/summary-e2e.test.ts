@@ -286,14 +286,19 @@ describe('摘要端到端', () => {
       env: { TEST_KEY: KEY },
       tools: [bigTool],
       stream: rec.stream,
-      fetchImpl: summaryFetch('用不到'),
+      // 摘要请求一律失败：存根水位的「催摘要」（deps.kickSummary）不受
+      // idleSummarizeDelayMs 管，照样会发。原来靠下面 openStoreSummaries 开库
+      // 顺手删掉在途行才「一条都没有」——那正是兄弟开库误删在途摘要的 bug
+      // （note sibling-open-drops-inflight-summary），修掉后得让它真的摘不出来
+      fetchImpl: (async () => new Response('bad', { status: 400 })) as unknown as typeof fetch,
       skipLock: true,
     })
 
     await drain(session.send(long('第一个问题')))
     await drain(session.send(long('第二个问题')))
     // 故意**不**调 summarizeIdle
-    expect(openStoreSummaries(dir)).toEqual([]) // 前提：一条摘要都没有
+    // 前提：没有生成完的摘要（在途的那行进不了 context，见上）
+    expect(openStoreSummaries(dir).filter((row) => row.status === 'ready')).toEqual([])
 
     await drain(session.send(long('第三个问题')))
     await session.close()

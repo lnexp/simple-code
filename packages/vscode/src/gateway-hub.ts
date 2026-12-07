@@ -46,6 +46,10 @@ export type GatewayHubDeps = {
   feishu: FeishuAdapter
   /** /切换 的显式目标持久化在 state.json（watermark 同文件，合并写） */
   stateFile: string
+  /** 助手 folder（null/缺省 = 不过滤，向后兼容）：助手主任务的 done 只有
+   *  回答末尾带〔待回复〕才推手机（12-07 拍板，多数轮只是记录不打扰）；
+   *  error/审批卡/其他 folder/派出去的任务（owner 非空）不受影响 */
+  assistantFolder?: string | null
   log: (ev: Record<string, unknown>) => void
 }
 
@@ -203,6 +207,18 @@ export function createGatewayHub(deps: GatewayHubDeps) {
       if (knownKeys.has(item.key) || pushedKeys.has(item.key)) continue
       knownKeys.add(item.key)
       if (!readPushOn(deps.stateFile)) continue
+      // 12-07 拍板：助手主任务的完成推送选择性——「需要用户回复」才推。
+      // 标记由 gateway-assistant 的 turn 文案约定（〔待回复〕，末行精确
+      // 四字加括号）。key 已进 knownKeys（重开推送不补），不进
+      // pushedKeys——本来就没推
+      if (
+        deps.assistantFolder != null &&
+        item.kind === 'done' &&
+        item.folder === deps.assistantFolder &&
+        (item.owner ?? '') === '' &&
+        !(item.text ?? '').trimEnd().endsWith('〔待回复〕')
+      )
+        continue
       pushedKeys.add(item.key)
       recordPushed(item.key)
       if (item.kind === 'approval') {

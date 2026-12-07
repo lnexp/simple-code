@@ -89,9 +89,10 @@ const state: ToWebview = {
   effort: null,
   effortOverridden: false,
   presets: [],
-  approvalOn: true,
+  attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
 }
 
 describe('历史回放接线', () => {
@@ -161,7 +162,9 @@ describe('历史回放接线', () => {
       presets: [],
       imagesEnabled: false,
       contextWindow: 0,
-      approvalOn: true,
+      summaryInContext: true,
+      pullSegments: false,
+      attendance: 'attended' as const,
     })
     const app = mount()
     app.send(state)

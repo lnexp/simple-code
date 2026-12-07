@@ -42,6 +42,7 @@ const taskState = (name: string) => ({
   presets: [],
   imagesEnabled: false,
   contextWindow: 0,
+  pullSegments: false,
   attendance: 'attended' as const,
   summaryInContext: true,
 })

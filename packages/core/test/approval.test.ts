@@ -866,7 +866,7 @@ describe('always 白名单（approval.json，两个力度）', () => {
     }
     // eval 的 JS（含正则字面量）不再当路径判
     allowB(
-      `agent-browser eval "(function(){const el=[...document.querySelectorAll('*')].find(e=>e.children.length===0&&/对比分析中国劳动合同法/.test(e.textContent||''));el&&el.click();return el?'ok':'miss'})()" 2>&1 | tail -1`,
+      `agent-browser eval "(function(){const el=[...document.querySelectorAll('*')].find(e=>e.children.length===0&&/对比分析劳动制度选编/.test(e.textContent||''));el&&el.click();return el?'ok':'miss'})()" 2>&1 | tail -1`,
     )
     allowB(`agent-browser eval "(function(){const t=document.body.innerText;return t.length})()"`)
     // 别的子命令吃真路径：key 不匹配，照常判（.env 读形态也拦）

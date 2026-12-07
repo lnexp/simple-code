@@ -230,7 +230,7 @@ describe('卡片点击解析（§15.2 实测形状）', () => {
     expect(c).not.toBeNull()
     expect(c?.action).toEqual({ kind: 'approval', act: 'deny', reason: '测试理由' })
     expect(c?.token).toBe('c-TOKEN-MASKED')
-    expect(c?.messageId).toBe('om_x100b60f0b8dc78acde6fb883959dc4f')
+    expect(c?.messageId).toBe('om_x66666666666666666666666666666666')
   })
 
   it('独立按钮（20:53 实测样本卡）：字段齐全但 act 非 to → null（设计的审批卡走 form，不走这形状）', () => {

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { Message, Part } from '../src/llm/types.ts'
+import type { Message, Part, Usage } from '../src/llm/types.ts'
 import { estimateMessageTokens } from '../src/loop/tokens.ts'
 import { listBucketFiles, resolveBucketFile } from '../src/session/buckets.ts'
 import { lastRegionLine, MEMORY_RELATIVE, openStore, type Store } from '../src/session/store.ts'
@@ -95,6 +95,60 @@ describe('迁移（2026-11-06 messages_restore 索引）', () => {
   })
 })
 
+describe('迁移（2026-11-28 慢查询索引）', () => {
+  it('新库打开后三索引在——开库清理与面板翻页不走全表扫', async () => {
+    // 某项目 8.9 万步库实测：dropUnfinishedSummaries 空扫 321ms、
+    // reconcileStepUnloaded 全表 100ms、historyPageOnce live=false 首翻
+    // 8.3 万行临时排序 2.6s。三条索引后 0ms / 0.2ms / 0.3ms
+    const dir = await mkdtemp(join(tmpdir(), 'sc-idx-'))
+    try {
+      const store = openStore(dir)
+      const db = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'))
+      const idx = (t: string) =>
+        (
+          db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?").all(t) as {
+            name: string
+          }[]
+        ).map((r) => r.name)
+      expect(idx('messages')).toContain('messages_timeline')
+      expect(idx('steps')).toContain('steps_unloaded')
+      expect(idx('summaries')).toContain('summaries_status')
+      const plan = (sql: string) =>
+        (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) =>
+          String(r.detail),
+        )
+      // 翻页查询：排序键 turn_id DESC, COALESCE(step_id,0) DESC, id DESC 与
+      // timeline 列序一致，表达式匹配上 COALESCE——不再 TEMP B-TREE
+      const hist = plan(
+        `SELECT m.id FROM messages m JOIN turns t ON t.id = m.turn_id
+         WHERE m.state = 'unloaded' AND m.owner IS NULL
+           AND (t.owner IS NULL AND t.state != 'reserved')
+           AND m.id NOT IN (SELECT value FROM json_each('[]'))
+         ORDER BY m.turn_id DESC, COALESCE(m.step_id, 0) DESC, m.id DESC LIMIT 100`,
+      ).join('\n')
+      expect(hist).toMatch(/SEARCH m USING (COVERING )?INDEX messages_timeline/)
+      expect(hist).not.toMatch(/TEMP B-TREE/)
+      // 开库清理：DELETE 走部分索引定位 pending/generating（常态 0 行）
+      const drop = plan(
+        `DELETE FROM summaries WHERE status IN ('pending', 'generating')
+           AND in_context = 0 AND id NOT IN ()`,
+      ).join('\n')
+      expect(drop).toMatch(/SEARCH summaries USING INDEX summaries_status/)
+      // UPDATE 只扫活跃 step（部分索引收敛 unloaded=0 的行）
+      const recon = plan(
+        `UPDATE steps SET unloaded = 1
+         WHERE unloaded = 0
+           AND EXISTS (SELECT 1 FROM messages m WHERE m.step_id = steps.id)`,
+      ).join('\n')
+      expect(recon).toMatch(/SCAN steps USING COVERING INDEX steps_unloaded/)
+      db.close()
+      store.close()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('落盘与读回', () => {
   it('重启后历史一字不差', async () => {
     const dir = await workspace()
@@ -153,6 +207,33 @@ describe('落盘与读回', () => {
     expect(ended).toBeLessThanOrEqual(Date.now())
     expect(ended).not.toBe(when + 5 * 60_000)
     store.close()
+  })
+
+  it('lastRespondedAt 从最新 step 倒着扫、碰到即停，不按 steps_turn 取全轮再排序', async () => {
+    // 2026-11-28：fae1f7b 加 steps_turn 后，规划器改成 turns_owner → steps_turn
+    // 取出主任务全部 step 再 TEMP B-TREE 排序，某项目 副本冷 1.5–1.8s（原 0.3ms）；
+    // getSession 每次都跑，面板切目录一次卡一下。量时间不稳，锁查询计划
+    const dir = await workspace()
+    const store = openStore(dir)
+    store.beginTurn({ model: 'p/m', effort: null })
+    store.save([userSays('一'), assistantSays('二')])
+    const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare')
+    let sql: string | undefined
+    try {
+      expect(store.lastRespondedAt()).not.toBeNull()
+      sql = prepare.mock.calls.map(([text]) => text).find((text) => text.includes('responded_at'))
+    } finally {
+      prepare.mockRestore()
+    }
+    store.close()
+    expect(sql).toBeDefined()
+    const db = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'))
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map(
+      (row) => String(row.detail),
+    )
+    db.close()
+    expect(plan[0]).toMatch(/^SCAN s\b/)
+    expect(plan.join('\n')).not.toMatch(/TEMP B-TREE/)
   })
 
   it('多次 save 是替换不是追加', async () => {
@@ -777,6 +858,38 @@ describe('摘要（3b-1）', () => {
     store.close()
   })
 
+  it('inContextSummaries = summaries() 滤在场行（同顺序）；newestSummaryId 只看本视角', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    expect(store.newestSummaryId()).toBe(0)
+    // 乱序插入：顺序得靠 ORDER BY covers_from, level，不能是插入顺序。全用
+    // ready——pending 且离场的行会被开库清理（dropUnfinishedSummaries）删掉
+    const ready = (over: Partial<Parameters<Store['addSummary']>[0]>) =>
+      store.addSummary(draft({ status: 'ready', ...over }))
+    const l1 = ready({ level: 1, coversFrom: 1, coversTo: 4 })
+    ready({ coversFrom: 3, coversTo: 4, inContext: false, supersededBy: l1 })
+    ready({ coversFrom: 1, coversTo: 2, inContext: false, supersededBy: l1 })
+    ready({ coversFrom: 5, coversTo: 5 })
+    const last = ready({ coversFrom: 6, coversTo: 6, inContext: false })
+
+    const all = store.summaries()
+    // 前提：确实混着离场行（被替代的、还没进场的），否则两边相等是空的
+    expect(all.filter((s) => !s.inContext)).toHaveLength(3)
+    expect(store.inContextSummaries()).toEqual(all.filter((s) => s.inContext))
+    expect(store.inContextSummaries().map((s) => s.coversFrom)).toEqual([1, 5])
+    expect(store.newestSummaryId()).toBe(last)
+
+    // 任务视角：任务的行 id 比 last 大——主任务的最大 id 不能被任务的行带跑
+    const task = openStore(dir, { task: scopeOf(createTask(dir, '视角')) })
+    const taskId = task.addSummary(draft({ coversFrom: 9, coversTo: 9 }))
+    expect(taskId).toBeGreaterThan(last)
+    expect(store.newestSummaryId()).toBe(last)
+    expect(task.newestSummaryId()).toBe(taskId)
+    expect(task.inContextSummaries()).toEqual(task.summaries().filter((s) => s.inContext))
+    task.close()
+    store.close()
+  })
+
   it('生成完成后 status 变 ready、text 被替换', async () => {
     const dir = await workspace()
     let store = openStore(dir)
@@ -831,13 +944,31 @@ describe('摘要（3b-1）', () => {
     let store = openStore(dir)
     // inContext: false 才是真实状态——没生成完的行进不了 context（上面那条
     // 理由）。draft() 默认的 true 是这个文件早年的夹具，跟生产状态对不上
-    const id = store.addSummary(draft({ inContext: false }))
-    store.startSummary(id)
+    // 直接写 generating、不走 startSummary：后者会登记为本进程在途，同进程
+    // 重开不删（下一条）。进程没了登记表也没了，等价于这里的直接写
+    store.addSummary(draft({ inContext: false, status: 'generating' }))
     expect(store.summaries()[0]?.status).toBe('generating') // 前提：确实卡住了
 
     store = reopen(dir, store)
 
     expect(store.summaries()).toEqual([])
+    store.close()
+  })
+
+  it('对照：本进程正在生成的行（startSummary 过、还没 finish）重开不删', async () => {
+    // 同进程主任务与任务会话共用一个库，任何一次 getSession 都会开库清理。
+    // 删了兄弟会话在途的行，那边 finish 更新 0 行、续链判没进展停掉，债留到
+    // 任务关闭当场补（2026-11-26 某项目 关闭 25–42s）
+    const dir = await workspace()
+    let store = openStore(dir)
+    const id = store.addSummary(draft({ inContext: false }))
+    store.startSummary(id)
+
+    store = reopen(dir, store)
+
+    expect(store.summaries().map((row) => row.status)).toEqual(['generating'])
+    store.finishSummary(id, '描述', '标题')
+    expect(store.summaries().map((row) => row.status)).toEqual(['ready'])
     store.close()
   })
 
@@ -847,7 +978,8 @@ describe('摘要（3b-1）', () => {
     // 下次启动时**凭空消失**——不报错，只是那一段没了
     const dir = await workspace()
     let store = openStore(dir)
-    store.startSummary(store.addSummary(draft({ inContext: true })))
+    // 不走 startSummary：登记为在途的话是在途豁免保住了它，测不到这条守卫
+    store.addSummary(draft({ inContext: true, status: 'generating' }))
 
     store = reopen(dir, store)
 
@@ -867,10 +999,14 @@ describe('摘要（3b-1）', () => {
 
     const first = store.nextSegmentToSummarize(1_000_000, null)
     expect(first).not.toBeNull() // 前提：本来就有候选
-    const id = store.addSummary(
-      draft({ coversFrom: first?.from ?? 0, coversTo: first?.to ?? 0, inContext: false }),
+    store.addSummary(
+      draft({
+        coversFrom: first?.from ?? 0,
+        coversTo: first?.to ?? 0,
+        inContext: false,
+        status: 'generating',
+      }),
     )
-    store.startSummary(id)
     // 卡住期间这一段被那行盖着，挑不到（挑得到就是在重复摘同一段）
     expect(store.nextSegmentToSummarize(1_000_000, null)?.from).not.toBe(first?.from)
 
@@ -1271,9 +1407,7 @@ describe('摘要候选优先给还占着 context 的 turn', () => {
     // 2026-11-06 messages_restore(owner,state,step_id) 索引加入后 m2 改走它
     // （COVERING，索引内定位 owner+state，一样不回表）——本意是「不逐 step
     // 回表读消息行」，两种走法都满足
-    expect(plan).toMatch(
-      /SEARCH m2 USING (COVERING )?INDEX messages_(live|restore)/,
-    )
+    expect(plan).toMatch(/SEARCH m2 USING (COVERING )?INDEX messages_(live|restore)/)
     expect(plan).not.toMatch(/CORRELATED/)
   })
 })
@@ -1814,5 +1948,55 @@ describe('owner 回填一次性迁移（2026-11-18 切目录卡顿修复）', ()
       owner: null,
     })
     again.close()
+  })
+})
+
+describe('预算基线按模型隔离（usage_baseline.model，2026-11-30）', () => {
+  const used = (input: number): Usage => ({
+    inputTokens: input,
+    outputTokens: 1,
+    cacheCreationInputTokens: 0,
+    cacheReadInputTokens: 0,
+    reasoningTokens: 0,
+  })
+
+  it('换模型后不恢复：基线是旧模型 tokenizer 数的，同样内容换个模型数不对', async () => {
+    // runlog 按估算归一：同内容 Claude 数出来约是 GLM 的 1.47 倍——GLM 的基线给
+    // Claude 用偏低（可能撞窗口），反过来偏高（误压缩）
+    const dir = await mkdtemp(join(tmpdir(), 'sc-ub-'))
+    try {
+      const store = openStore(dir)
+      store.writeUsageBaseline(used(1000), 'anchor-a', 'mb/glm')
+      expect(store.readUsageBaseline('mb/claude')).toBeNull()
+      expect(store.readUsageBaseline('mb/glm')).toEqual({ usage: used(1000), anchor: 'anchor-a' })
+      store.close()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('PR #4 原版表（无 model 列）：开库补列，旧行不恢复，新行照写', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sc-ub-'))
+    try {
+      openStore(dir).close()
+      const db = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'))
+      db.exec('DROP TABLE usage_baseline')
+      db.exec(`CREATE TABLE usage_baseline (
+        owner TEXT PRIMARY KEY, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+        cache_creation_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL,
+        reasoning_tokens INTEGER NOT NULL, anchor TEXT NOT NULL, updated_at TEXT NOT NULL)`)
+      db.exec(
+        `INSERT INTO usage_baseline VALUES ('', 9999, 1, 0, 0, 0, 'old-anchor', '2026-11-20')`,
+      )
+      db.close()
+
+      const store = openStore(dir)
+      expect(store.readUsageBaseline('mb/glm')).toBeNull()
+      store.writeUsageBaseline(used(5), 'new-anchor', 'mb/glm')
+      expect(store.readUsageBaseline('mb/glm')).toEqual({ usage: used(5), anchor: 'new-anchor' })
+      store.close()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

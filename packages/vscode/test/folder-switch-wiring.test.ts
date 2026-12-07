@@ -56,9 +56,10 @@ const state = (folder: string, running = false): ToWebview => ({
   effort: 'high',
   effortOverridden: false,
   presets: [],
-  approvalOn: true,
+  attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
 })
 
 const folders = (active: string): ToWebview => ({
@@ -340,7 +341,9 @@ describe('切目录恢复任务选中（B 方案：lastBranch 按目录记选中
     presets: [],
     imagesEnabled: false,
     contextWindow: 0,
-    approvalOn: true,
+    summaryInContext: true,
+    pullSegments: false,
+    attendance: 'attended' as const,
   })
   const tasksMsg = (folder: string, names: string[]): ToWebview => ({
     type: 'tasks',

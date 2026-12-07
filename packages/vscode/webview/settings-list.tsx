@@ -53,16 +53,7 @@ type MainProps = {
 }
 
 export function SettingsMain(props: MainProps) {
-  const {
-    view,
-    section,
-    serverError,
-    push,
-    robot,
-    onSection,
-    onBack,
-    onOpenFile,
-  } = props
+  const { view, section, serverError, push, robot, onSection, onBack, onOpenFile } = props
   const sections = [
     ...SECTIONS,
     ...(push === null ? [] : [PUSH_SECTION]),
