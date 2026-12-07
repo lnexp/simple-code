@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import net from 'node:net'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 /**
  * "$SIMPLE_CODE_TASK" "<任务书>"  或  "$SIMPLE_CODE_TASK" <<'MD' … MD（stdin）
  * "$SIMPLE_CODE_TASK" --model <名> <<'MD' … MD   指定模型（规则 14，只认 taskModels 里的）
@@ -14,6 +17,7 @@
  * 宿主里 / 宿主已关闭）；3 参数错（任务书为空、--model 后没写名字）。
  */
 import {
+  type CliXReply,
   PARENT_GOAL_BRIEFING,
   TASK_PORT_ENV,
   TASK_TOKEN_ENV,
@@ -45,11 +49,49 @@ const USAGE =
   `用法："$SIMPLE_CODE_TASK" [--model <名>] [--lean] "<任务书>"，或 "$SIMPLE_CODE_TASK" [--model <名>] <<'MD' … MD。` +
   `任务书首行当任务名；--goal 读目标模式派单纪律（再 --goal --go 正式派）；"$SIMPLE_CODE_TASK" --models 列出可选模型\n`
 
+/** 跨项目派发走网关 sock（M2，personal-assistant-m2.md §3.1）。env 覆盖
+ *  供测试；生产固定 ~/.simple-code/run/gateway.sock（网关 gateway-main.ts） */
+const GATEWAY_SOCK_ENV = 'SC_GATEWAY_SOCK'
+const defaultGatewaySock = (): string => join(homedir(), '.simple-code/run/gateway.sock')
+
+/** 连网关：一行请求换一行回复。字符串 = 不可达/超时的错误文案 */
+function askGateway(
+  env: NodeJS.ProcessEnv,
+  req: Record<string, unknown>,
+): Promise<CliXReply | string> {
+  const sockPath = env[GATEWAY_SOCK_ENV] ?? defaultGatewaySock()
+  return new Promise((resolve) => {
+    const sock = net.connect(sockPath)
+    let got = ''
+    const done = (r: CliXReply | string): void => {
+      sock.destroy()
+      resolve(r)
+    }
+    sock.setEncoding('utf8')
+    sock.on('connect', () => sock.write(JSON.stringify(req) + '\n'))
+    sock.on('data', (d: string) => {
+      got += d
+      const i = got.indexOf('\n')
+      if (i < 0) return
+      try {
+        done(JSON.parse(got.slice(0, i)) as CliXReply)
+      } catch {
+        done({ ok: false, error: '网关回了不认识的响应' })
+      }
+    })
+    sock.on('error', (e) =>
+      done(`网关不可达：${e.message}（手机遥控同一进程，没开就没法跨项目）\n`),
+    )
+    setTimeout(() => done('网关不可达：等响应超时（35 秒）\n'), 35_000).unref?.()
+  })
+}
+
 /** 拆出 --model <名> / --models / --lean / --help，剩下的是任务书参数。
  *  null = --model 后没跟名字。--help 之外以 -- 开头的裸参（没有值语义的）
  *  一并按用法输出——2026-11-05 实案：模型把 --help 当任务书派了个空任务 */
 export function parseArgs(argv: string[]): {
   model?: string
+  folder?: string
   list: boolean
   rest: string[]
   lean?: true
@@ -59,6 +101,7 @@ export function parseArgs(argv: string[]): {
 } | null {
   const rest: string[] = []
   let model: string | undefined
+  let folder: string | undefined
   let lean = false
   let goal = false
   let go = false
@@ -70,6 +113,9 @@ export function parseArgs(argv: string[]): {
     else if (a === '--model') {
       model = argv[++i]
       if (model === undefined || model === '') return null
+    } else if (a === '--folder') {
+      folder = argv[++i]
+      if (folder === undefined || folder === '') return null
     } else if (a === '--lean') lean = true
     else if (a === '--goal') goal = true
     else if (a === '--go') go = true
@@ -80,6 +126,7 @@ export function parseArgs(argv: string[]): {
   }
   return {
     ...(model !== undefined ? { model } : {}),
+    ...(folder !== undefined ? { folder } : {}),
     ...(lean ? { lean: true } : {}),
     ...(goal ? { goal: true } : {}),
     ...(go ? { go: true } : {}),
@@ -148,6 +195,12 @@ export async function taskMain(
     process.stdout.write(USAGE)
     return 0
   }
+  // 跨项目派发（M2，§3.1）：--folder 与 --goal/--lean 不组合——goal 纪律与
+  // lean 都是本窗口任务桥的语义，跨项目派发走网关另一条路
+  if (args.folder !== undefined && (args.goal === true || args.lean === true)) {
+    process.stderr.write('--folder 不与 --goal/--lean 组合。' + USAGE)
+    return 3
+  }
   // goal 两段式准入（goal-mode.md）：--goal 首调（不带 --go）不派单，返回
   // 父任务纪律——任务书质量（目标写法/验收标准/awake 时长）在派单那一刻就
   // 定了，纪律必须前置读到
@@ -164,6 +217,36 @@ export async function taskMain(
     process.stderr.write(USAGE)
     return 3
   }
+  const root = rootOf(env, process.cwd())
+  // --folder：直连网关派到目标目录（不经本窗口任务桥）
+  if (args.folder !== undefined) {
+    // 规范化：~ 展开为 homedir、去末尾斜杠、相对路径按 cwd 解析——网关
+    // 按字符串精确比对窗口目录（gateway-xtask），原样透传会被误判「窗口没开」
+    const expanded =
+      args.folder === '~' || args.folder.startsWith('~/')
+        ? join(homedir(), args.folder.slice(1))
+        : args.folder
+    const folder = resolve(expanded)
+    const r = await askGateway(env, {
+      type: 'cli-dispatch',
+      root,
+      folder,
+      brief,
+      ...(args.model !== undefined ? { model: args.model } : {}),
+    })
+    if (typeof r === 'string') {
+      process.stderr.write(r)
+      return 2
+    }
+    if (!r.ok) {
+      process.stderr.write(`派任务失败：${r.error}\n`)
+      return 1
+    }
+    process.stdout.write(
+      `已派出 ${folder} · ${r.name ?? '任务'}。它在目标窗口的任务条里独立跑，结束时结论经网关回到这里。\n`,
+    )
+    return 0
+  }
   const port = env[TASK_PORT_ENV]
   const token = env[TASK_TOKEN_ENV]
   if (!port || !token) {
@@ -172,7 +255,6 @@ export async function taskMain(
     )
     return 2
   }
-  const root = rootOf(env, process.cwd())
   if (args.list) return listModels(port, token, root)
   const body = await call<TaskDispatchResponse>(port, token, '/dispatch', {
     brief,

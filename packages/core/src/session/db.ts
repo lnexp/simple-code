@@ -31,6 +31,9 @@ export type Db = {
 
 export type SqlValue = string | number | null
 
+/** wal 文件从头复用时截到的上限（字节），见 openDb */
+export const WAL_SIZE_LIMIT = 64 * 1024 * 1024
+
 export function openDb(path: string): Db {
   mkdirSync(dirname(path), { recursive: true })
   const db = new DatabaseSync(path)
@@ -50,6 +53,11 @@ export function openDb(path: string): Db {
   // commit，且**不会损坏数据库**——我们能承受丢最后一条消息，不能承受库坏
   db.exec('PRAGMA synchronous = NORMAL')
   db.exec('PRAGMA foreign_keys = ON')
+  // wal 回写后从头复用、但文件不缩：有长读事务占着旧快照时没法从头覆盖，只能
+  // 往后长，长上去就一直是历史最大长度（2026-11-25 某项目：wal 3.0G、有效
+  // 内容约 2MB）。设了上限，下次从头复用时截到这么大；平时 wal 在 4MB（自动
+  // 回写阈值 1000 页）上下，64MB 留足余量，不至于反复截了又长
+  db.exec(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT}`)
 
   return {
     exec: (sql) => db.exec(sql),

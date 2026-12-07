@@ -77,6 +77,16 @@ export class ChatPanel implements vscode.WebviewViewProvider {
    *  面板显隐变了。多个订阅者（im-gateway.md §5.4：各窗口单开一份 feed），
    *  返回取消函数 */
   private robotChangeSubs = new Set<() => void>()
+  /** 跨项目回执的上行口（gateway.ts setXtaskPost 注入）：null = 网关没连上 */
+  private xtaskPost:
+    | ((x: {
+        folder: string
+        origin: { folder: string; owner: string }
+        task: string
+        status: string
+        reply: string
+      }) => Promise<boolean>)
+    | null = null
   /** 本窗口面板最后一次手打发话的时刻。0 = 没发过（im-gateway.md §5.6） */
   onRobotChange(cb: () => void): () => void {
     this.robotChangeSubs.add(cb)
@@ -209,6 +219,10 @@ export class ChatPanel implements vscode.WebviewViewProvider {
             install: () => installRobot(),
           },
           openExternal: (url) => vscode.env.openExternal(vscode.Uri.parse(url)),
+          // 跨项目回执上行（M2）：动态取——gateway.ts 比 bridge 建得晚，
+          // 而且面板没连网关时（没启用）永远 null。网关没连上 = false，
+          // tasks 侧保持 pending 等重试
+          xtaskPost: (x) => (this.xtaskPost !== null ? this.xtaskPost(x) : Promise.resolve(false)),
           // vscode.open 而不是 showTextDocument：后者只收文本文件，vscode.open
           // 对图片/二进制交给对应的编辑器（PNG 会开内置预览，和 view_image 体验闭环）
           // 拼好的 abs 不存在时兜底：模型给的相对路径常是包片段
@@ -237,6 +251,16 @@ export class ChatPanel implements vscode.WebviewViewProvider {
                 // 文件存在但 vscode.open 拒开（权限/特殊文件）：还是得有个响，
                 // 只是和「路径不存在」分开说
                 .then(undefined, () => vscode.window.showInformationMessage(`打不开：${p}`))
+            // 目录（pathlink 2026-12-02 起认尾斜杠目录）：vscode.open 对目录会
+            // 弹新窗口，改交系统文件管理器（mac = Finder）——openExternal 的
+            // file: Uri 走 OS 默认打开。返回 false = 系统没接住，同「打不开」口径
+            if (fsStatSync(abs, { throwIfNoEntry: false })?.isDirectory()) {
+              return vscode.env
+                .openExternal(vscode.Uri.file(abs))
+                .then((ok) =>
+                  ok ? undefined : vscode.window.showInformationMessage(`打不开：${abs}`),
+                )
+            }
             if (existsSync(abs)) {
               return open(abs)
             }
@@ -374,6 +398,28 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     return (
       this.router?.dispatchFromAgent(req) ?? Promise.resolve({ ok: false, error: '面板还没打开' })
     )
+  }
+
+  /** 跨项目回执上行（M2，gateway.ts 注入）：网关侧没连上时为 null，
+   *  bridge 那头收 Promise(false)——manifest.callback 保持 pending 等重试 */
+  setXtaskPost(
+    post:
+      | ((x: {
+          folder: string
+          origin: { folder: string; owner: string }
+          task: string
+          status: string
+          reply: string
+        }) => Promise<boolean>)
+      | null,
+  ): void {
+    this.xtaskPost = post
+  }
+
+  /** 窗口与网关（重）连上（gateway.ts onConnect）：各目录 bridge 补发
+   *  跨项目任务未送达的回执 */
+  resendXResults(): void {
+    this.router?.resendXResults()
   }
 
   /** bin --models（规则 14）：root 所在目录的 taskModels。兜底同 dispatchFromAgent */

@@ -194,7 +194,7 @@ describe('renderer 感知层（着色 + 代码块缓冲）', () => {
     // 表格被劈在多个 delta 里，且中间隔了 text_end（qwen 流多段交替）
     r.on(ev({ type: 'text_delta', text: '结论：\n| 目录 | 内容 |\n| --- | --- |\n' }))
     r.on(ev({ type: 'text_end' }))
-    r.on(ev({ type: 'text_delta', text: '| 广州资产POC | 尽调 |\n| 评测 | 报告 |\n' }))
+    r.on(ev({ type: 'text_delta', text: '| 示例项目POC | 尽调 |\n| 评测 | 报告 |\n' }))
     r.on(ev({ type: 'text_end' }))
     // 表格是最后一块：靠 done() 冲（与未闭合围栏同语义——块尾才重放）
     r.done()
@@ -202,7 +202,7 @@ describe('renderer 感知层（着色 + 代码块缓冲）', () => {
     // 前导行先出（不等表格），表格整块在后面
     expect(raw.indexOf('结论：')).toBeLessThan(raw.indexOf('┌'))
     expect(raw).toContain(`┌${'─'.repeat(13)}┬${'─'.repeat(6)}┐`)
-    expect(raw).toContain('广州资产POC')
+    expect(raw).toContain('示例项目POC')
     // 攒表期间 text_end 的换行不插进表中间：框线后紧跟数据不空行
     expect(raw).not.toMatch(/┐\n\n/)
   })

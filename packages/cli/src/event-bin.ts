@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * $SIMPLE_CODE_EVENT 的 CLI 壳。事件档案（v3 可控式归档，archiver.ts）：
- * 活跃战役状态板（.simple-code/events/，front matter + H1 + 进展时间序），
- * 归档=单次归类判断+原子落盘。
+ * $SIMPLE_CODE_EVENT 的 CLI 壳。事件档案：活跃战役状态板
+ * （.simple-code/events/，front matter + H1 + 进展时间序）。2026-12-04
+ * 起停自动归档（note event-usefulness-audit-2026-12-04），旧档只读保留。
  *
  *   "$SIMPLE_CODE_EVENT" list                    # 清单（默认收起超半年未用）
  *   "$SIMPLE_CODE_EVENT" list --all             # 全量清单
@@ -20,7 +20,7 @@
  * （rename 此前已开）。开的不是 write：正文大段仍不维护（v3 的取舍，
  * 档案是状态板，过程细节在 turns/git），写歪了追一笔订正、描述跑偏了
  * 改一行，而不是整篇重写——那正是 v1/v2 丢信息/塞旧文/格式漂移的来源。
- * 正常产出仍归 archiver：归档漏了等下个摘要批次自然补。
+ * 跨天进度不再进档案，记 goal note 的「进展」节。
  */
 import {
   appendProgress,

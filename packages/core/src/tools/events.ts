@@ -2,10 +2,10 @@
  * 事件档案的存储层（v3 可控式）：`.simple-code/events/` 一事一文件，
  * front matter + H1 + 「## 进展」时间序。
  *
- * 与 notes 的分工：notes 是 agent **主动**写的结论记忆；events 是机制产出
- * 的**活跃战役状态板**——归档由「单次归类判断 + 原子落盘」完成（loop/
- * archiver.ts），模型只产判断（归到哪/一句话进展/可选新描述），写盘全部
- * 走本模块三个原语：createEvent / appendProgress / updateDescription。
+ * 与 notes 的分工：notes 是 agent **主动**写的结论记忆；events 曾由自动
+ * 归档产出（2026-12-04 停用，note event-usefulness-audit-2026-12-04），
+ * 现只剩 CLI 点状订正，落盘走本模块原语：createEvent / appendProgress /
+ * updateDescription。
  *
  * 为什么在 `.simple-code/` 顶层不在 memory/ 下：memory 装的是上下文机制的
  * 内部状态（会降级/重建/衰减），events 是资产（只增改、跨 session 永续）。
@@ -92,9 +92,19 @@ export function loadEvents(root: string): EventCard[] {
 /** bin 的 list：一行式 `name — description`（system prompt 索引只用名称，那边自己拼） */
 /** list：一行式 name + description。默认收起超半年未用（信号
  * max(lastRead, updated)——progress 追加算活动），--all 全量
- * （memory-time-decay ②） */
-export function listEvents(root: string, all = false): string {
+ * （memory-time-decay ②）。order 'created'：按诞生时间旧→新（归档分类
+ * 请求用，同 selector 的 byCreated）——新档落末尾、追加进展不挪位置，
+ * 清单字节稳定才进副模型前缀缓存（2026-11-30：updated 序下归档命中 7%） */
+export function listEvents(
+  root: string,
+  all = false,
+  order: 'updated' | 'created' = 'updated',
+): string {
   const cards = loadEvents(root)
+  if (order === 'created')
+    cards.sort(
+      (a, b) => (a.created ?? '').localeCompare(b.created ?? '') || a.name.localeCompare(b.name),
+    )
   if (cards.length === 0) return '（events 目录为空或不存在——尚无归档）'
   const { visible, hidden } = splitByDecay(cards, eventSignal)
   const lines = (all ? cards : visible).map(
@@ -338,23 +348,4 @@ export function mergeEvents(root: string, newName: string, oldNames: string[]): 
   writeFileSync(to, `${head + body}\n`, 'utf8')
   for (const o of olds) rmSync(join(dir, `${o.name}.md`))
   return `已合并 ${olds.map((o) => o.name).join(' + ')} → ${merged}（正文全保留，旧文件已移除，前身行在文件头）`
-}
-
-/**
- * system prompt 的**名称**索引：一行一条 name。设计意图（2026-09-17
- * 用户澄清）：索引只承担「有这么个事」的占位——具体什么事、进展到哪
- * 不进上下文，相关时再 read；name 的模糊/老化是接受的代价。条数 LRU
- * 封顶（loadEvents 已按 updated 降序）：与 notes 索引同一哲学——被挤出
- * 的只是常驻提醒，不是记忆（文件不删；archiver 分类器不受此限，老战役
- * 隔月回归仍 append 原档案）。
- */
-export function readEventsIndex(root: string): string | null {
-  const cards = loadEvents(root)
-  if (cards.length === 0) return null
-  const lines = cards.slice(0, EVENTS_INDEX_LIMIT).map((c) => `- ${c.name}`)
-  if (cards.length > EVENTS_INDEX_LIMIT)
-    lines.push(
-      `- ……另有 ${cards.length - EVENTS_INDEX_LIMIT} 条较早事件（"$SIMPLE_CODE_EVENT" list --all 全量）`,
-    )
-  return lines.join('\n')
 }

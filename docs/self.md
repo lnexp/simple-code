@@ -27,7 +27,7 @@ VS Code 多根窗口里每个 folder 是独立 session，上下文不串。
 |---|---|
 | 产品内建段（你开头读的这些） | 对话历史（会降分辨率、卸载到磁盘） |
 | 用户级 `~/.simple-code/AGENTS.md` + 项目根 `AGENTS.md` 全文（各 ≤2k token，用户级在前、冲突以项目级为准；建会话读一次、压缩点刷新，超限截断/保旧版） | 工具输出正文（body 截断，要精读自己 cat） |
-| notes / 教训 / 事件的**索引行**（name + description） | 三者的**正文**——只在你 `read` 时才进上下文 |
+| notes / 教训的**索引行**（name + description） | 两者的**正文**——只在你 `read` 时才进上下文 |
 | wiki 词条**目录页** `notes/wiki/index.md` 全文（不分 note 预算） | 词条**正文**——同样 `read` 时才进 |
 
 推论：**写 note/lesson 时，description 是唯一常驻的那行**，它决定「将来
@@ -91,11 +91,10 @@ VS Code 多根窗口里每个 folder 是独立 session，上下文不串。
   只在 VS Code 里；终端 sc 不触发。上次派出时间在 `.simple-code/reflect.json`，
   runlog 里 `ev: reflect_auto` 一次派出一行
 - **event**（`"$SIMPLE_CODE_EVENT" list/search/read/progress/describe/rename`）：
-  事件档案，活跃战役的状态板（`.simple-code/events/`，机制产出：摘要落库后
-  单次归类判断+原子追加进展）。查「之前那件事做到哪了」优先用它，别拼摘要
-  碎片。正常产出归 archiver（自动归档）；agent 可点状订正（2026-09-20 拍板，
-  推案 §5.4 的「会被重写冲掉」随 v3 无重写路径失效）：progress 追一笔、
-  describe 改描述、rename 改名——没有自由 write，正文大段不重写
+  事件档案，2026-12-04 停更（归档准确率不足，见 note
+  event-usefulness-audit-2026-12-04）：不再自动归档，system prompt 不带
+  event 索引。旧档在 `.simple-code/events/` 仍可 search/read；
+  跨天进度记 goal note（没立 goal 的靠 memory search / git log）
 
 ## 4. 工具集（tools / bash / patch / lsp / mcp）
 
@@ -182,6 +181,23 @@ bin 经凭据代理 `POST /websearch`，key 只在宿主展开；无代理时 bi
 文件直连，`${VAR}` 从当前环境展开）；审批静态规则（askCommands/
 denyCommands/nonPathFrom）在 `~/.simple-code/approval.json`，「始终允许」
 记在它的 paths（目录前缀，读写同权）。
+
+**飞书网关与个人助手**（gateway / 推送 / push / 手机 / assistant）：网关是
+独立进程 `<扩展目录>/dist/gateway.js`，pid 在 `~/.simple-code/run/gateway.pid`，
+日志在 `~/.simple-code/logs/<日期>.jsonl`（`"ev":"gateway_*"` / `"assistant_*"`）。
+- **推送到手机的开关**是 `~/.simple-code/gateway/state.json` 的 `push` 键
+  （布尔，缺省算开）：手机给机器人发 `/推送 开`/`/推送 关`、设置页「飞书推送」、
+  或只改这一个键都行；网关每次推送前现读，**不用重启**。开着时各窗口任务的
+  完成、出错、审批卡都推到手机。
+- `~/.simple-code/gateway/config.json`（enabled/larkCli/openId/chatId）与
+  个人助手的 `~/.simple-code/assistant/config.json` **只在网关启动时读一次**。
+  助手配置的 `hours`/`workdays` 是**工作时段，不是推送时段**：时段内飞书新消息
+  记待投并叫醒助手，时段外只记台账、下个工作时段开工时一起消化；
+  `groupWhitelist` 里的群无条件全量收，其余群按人数分级（超 `groupMaxMembers`，
+  默认 30，算大群，只收 @我 和本人发言）；`pollMinutes` 是轮询间隔。
+- **让这两份配置生效 = 换网关进程**：kill `run/gateway.pid` 里的 pid，再在任一
+  窗口 Reload Window，窗口侧发现网关不在会拉起新的（同版本 reload 不会自己换）。
+  换进程期间手机遥控和助手收消息都断，先问用户。
 
 常用键（速查，全量看 schema）：模型——`provider/model/baseUrl/apiKey/
 protocol/contextWindow/maxTokens/thinking/effort/cacheTtlMs`，多模型注册
@@ -270,3 +286,36 @@ sandbox 放宽（MCP 本就只认用户级 mcp.json）。`apiKey` 躺在全局 s
    `$SIMPLE_CODE_SKILL list` 能看到，按 skill 走。
 
 检测装没装：`which <命令>`。`skill list` 的输出尾行就指着本节。
+
+## 12. 从别的 agent 迁过来（迁移 / Cursor / Claude Code / Codex / OpenCode / CLAUDE.md / .cursor/rules）
+
+用户说「把 Cursor / Claude Code 的配置迁过来」时按本节做。SC 不读别家目录，
+做法是**一次性搬进 SC 自己的位置**（Codex 的 external-agent-migration 同一路数）。
+**先列「找到什么、搬到哪」给用户确认再写**——用户级文件影响所有项目；
+目标已存在的只合并、不覆盖。
+
+| 要搬的 | 别家位置 | 搬到 |
+|---|---|---|
+| 项目规则 | `CLAUDE.md`、`.cursorrules`、`.cursor/rules/*.mdc` | 项目根 `AGENTS.md`（Codex / OpenCode 本就用 AGENTS.md，不用搬） |
+| 用户级规则 | `~/.claude/CLAUDE.md`、`~/.cursor/rules/*.mdc`、`~/.codex/AGENTS.md`、`~/.config/opencode/AGENTS.md` | `~/.simple-code/AGENTS.md` |
+| skill | `~/.claude/skills/`、`~/.codex/skills/`、`~/.config/opencode/skills/`、项目 `.claude/skills/` | `~/.simple-code/skills/`、项目 `.simple-code/skills/` |
+| MCP | `~/.cursor/mcp.json`、`~/.claude.json`、`~/.codex/config.toml`、项目 `.cursor/mcp.json` / `.mcp.json` | `~/.simple-code/mcp.json`（只认用户级，项目的也合进这里） |
+
+- **规则**：AGENTS.md 每轮全文进上下文，只合并 `alwaysApply: true` 的 .mdc 与
+  CLAUDE.md 正文（去掉 front matter，同义规则留一条）；按 `globs` / description
+  触发的 .mdc 留在原处，AGENTS.md 写一行指路「改 <globs> 前读 .cursor/rules/x.mdc」
+- **skill**：两边都是 `<name>/SKILL.md` + front matter，整目录原样拷，用
+  `cp -RL`——别家 skill 目录常是指向 `~/.agents/skills` 的相对软链，`cp -R`
+  会拷出断链；`~/.codex/skills/.system` 是 Codex 自带的，不搬；同名先问用户
+- **MCP**：外层 `mcpServers`（Codex 是 TOML `[mcp_servers.<名>]`）改成 `servers`，
+  每个 server 的 `command/args/cwd/env` 或 `url/headers` 原样搬，SC 不认的字段
+  （`enabled`、`startup_timeout_sec`）去掉，headers 里的密钥写 `${VAR}`；命令
+  指向原工具安装目录的（Codex 自带的 node_repl、computer-use）不搬。搬完
+  `"$SIMPLE_CODE_MCP" tools <名>` 逐个试连
+- **聊天记录（可选）**：导入脚本在 SC 源仓库 `scripts/import-external.mjs`，不随
+  插件安装——clone 仓库、仓库根 `pnpm install` 后，在目标项目根跑
+  `node <仓库>/scripts/import-external.mjs --dry-run` 看清单，去掉 `--dry-run`
+  落盘到 `.simple-code/imports/<工具>/*.md`（只导归属本项目目录的会话，只有文字）。
+  导完写一条 note 指路（description 如「查以前在 Cursor 里讨论过什么时读——原文在
+  .simple-code/imports/，grep -r 查」），否则之后想不到去翻；`.simple-code/` 被
+  gitignore，`rg` 默认跳过它

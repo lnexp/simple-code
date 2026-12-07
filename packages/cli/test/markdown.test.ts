@@ -38,17 +38,17 @@ describe('renderTable（整块）', () => {
   const md = [
     '| 目录 | 内容 |\n',
     '| --- | --- |\n',
-    '| 广州资产POC | 尽调 |\n',
+    '| 示例项目POC | 尽调 |\n',
     '| 评测 | 报告 |\n',
   ]
   // （非 tty 的零污染由挂载层保证——render.ts 只在 tty.out 时调
   // renderTable/renderInline，见 render.test.ts 的管道用例）
   it('tty：框线重画，表头 bold，列宽按显示宽对齐（中文 2）', () => {
     const out = renderTable(md, tty)
-    // 列宽：col1 = max(目录4, 广州资产POC 8+3=11) → 13 dash；col2 = max(内容4, 尽调4) → 6
+    // 列宽：col1 = max(目录4, 示例项目POC 8+3=11) → 13 dash；col2 = max(内容4, 尽调4) → 6
     expect(out).toContain(`\x1b[90m┌${'─'.repeat(13)}┬${'─'.repeat(6)}┐\x1b[0m`)
     expect(out).toContain('\x1b[1m')
-    expect(out).toContain('广州资产POC')
+    expect(out).toContain('示例项目POC')
   })
   it('不像表格（无分隔行）不硬渲染：原样返回', () => {
     expect(renderTable(['| 就一行 |\n'], tty)).toBe('| 就一行 |\n')

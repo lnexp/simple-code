@@ -8,7 +8,7 @@ import type { Tool, ToolContext, ToolOutput } from './types.ts'
  * websearch（web-tools §4，D2 拍板 Exa）：jsonrpc tools/call 打 Exa 的
  * MCP 端点，匿名层缺省可用，key/url 可选（~/.simple-code/websearch.json，
  * 缺该文件 = 匿名层——见 websearch-bin）。
- * websearch.url 可选：指向同形状的代理端点（如 LLM Center 网关的
+ * websearch.url 可选：指向同形状的代理端点（如自建代理网关的
  * dashboard.exa.ai——2026-10-08 实测工具名/参数/响应格式与官方一致），
  * 此时 exaApiKey 改走 Authorization: Bearer 头。
  *

@@ -53,6 +53,8 @@ export type RobotTaskView = {
   /** 本轮开始的墙钟（running 时有意义），总览显示「在跑 N 分钟」 */
   startedAt: number | null
   lastTurn: TurnEnd | null
+  /** 最近一句（M2 --all）：taskSendList 同款截法，随 status 推送刷新 */
+  lastLine: string
   /** 用户参与过（手打消息或用户开的）：只有这种任务弹完成/出错提醒——
    *  agent 派、无人参与的完成只回调主任务（2026-11-06 用户定） */
   userTouched?: boolean
@@ -105,6 +107,8 @@ export type RobotTask = {
   owner?: string
   state: 'running' | 'waiting' | 'idle' | 'done' | 'error'
   since: string | null
+  /** 最近一句（可选：网关的 --all 用；robot 不收）。空串不带字段 */
+  lastLine?: string
 }
 
 export type RobotStatus = { type: 'status'; items: RobotItem[]; tasks: RobotTask[] }
@@ -215,6 +219,7 @@ export function createRobotFeed(opts?: {
           owner: t.owner,
           state,
           since: since === null ? null : iso(since),
+          ...(t.lastLine !== '' ? { lastLine: t.lastLine } : {}),
         })
       }
     }

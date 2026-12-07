@@ -10,11 +10,22 @@ const tokens = (s: string) =>
 describe('findPathTokens 识别口径', () => {
   it('中文文件名链接化（2026-09-11 实案：other-project 的讨论稿点不开）', () => {
     expect(
-      hits(
-        '详见 /Users/dev/Documents/workspace/other-project/限制型query修复方案_讨论稿.md（约 253 行）',
-      ),
-    ).toEqual(['/Users/dev/Documents/workspace/other-project/限制型query修复方案_讨论稿.md'])
+      hits('详见 /Users/dev/Documents/workspace/other-project/检索优化方案_讨论稿.md（约 253 行）'),
+    ).toEqual(['/Users/dev/Documents/workspace/other-project/检索优化方案_讨论稿.md'])
     expect(hits('见 docs/设计文档/初稿.md 一段')).toEqual(['docs/设计文档/初稿.md'])
+  })
+
+  it('~ 起点识别（2026-12-02 实案：~/Code/.../某智能检索-Agent链路说明.md 点不开）', () => {
+    expect(hits('看下 ~/Code/proj-a/docs/某智能检索-Agent链路说明-20261202.md')).toEqual([
+      '~/Code/proj-a/docs/某智能检索-Agent链路说明-20261202.md',
+    ])
+    // ~ 后必须紧跟 /：npm semver（~1.2.3）与裸 ~ 不中
+    expect(hits('依赖 ~1.2.3 的包')).toEqual([])
+    expect(hits('波浪号 ~ 单独不中')).toEqual([])
+    // 词中 ~ 不中：前字符得是词外边界（同目录路径的 isEdge 规则）
+    expect(hits('abc~/x/y.md')).toEqual([])
+    // URL 内脏不中：/ 与 ~ 互为前字符，两边都构不成合法起点
+    expect(hits('https://x.com/~/y.md 不中')).toEqual([])
   })
 
   it('CJK 进字素集不误伤普通中文句子', () => {
@@ -37,18 +48,48 @@ describe('findPathTokens 识别口径', () => {
     ])
   })
 
-  it('末段必须带扩展名——目录/无扩展不链接（vscode.open 目录会弹新窗口）', () => {
+  it('末段必须带扩展名，或以 / 结尾的目录——无扩展无尾斜杠不链接', () => {
     expect(hits('目录 docs 和 docs/ 子树不中')).toEqual([])
     expect(hits('image/png 这种 MIME 不中')).toEqual([])
     expect(hits('版本 1.2.3 不中')).toEqual([])
+    // 无尾斜杠的目录与 and/or 之类分不开，不认
+    expect(hits('在 .simple-code/tmp/poc-group-1202/docx-i18n 下')).toEqual([])
+    expect(hits('看 /Users/x/foo/bar 这个')).toEqual([])
+  })
+
+  it('尾斜杠目录整条链接（2026-12-02：点开交系统文件管理器）', () => {
+    // 用户实案：产物目录相对路径、带点的首段
+    expect(hits('产物在 .simple-code/tmp/poc-group-1202/docx-i18n/ 下')).toEqual([
+      '.simple-code/tmp/poc-group-1202/docx-i18n/',
+    ])
+    expect(hits('见 /Users/dev/Code/proj-a/docs/）')).toEqual(['/Users/dev/Code/proj-a/docs/'])
+    expect(hits('下载在 ~/Downloads/ 里')).toEqual(['~/Downloads/'])
+    expect(hits('放进 docs/设计文档/ 目录')).toEqual(['docs/设计文档/'])
+    // 区间：data-open-path 用 pathEnd，目录无行号 → pathEnd === end
+    const s = '看 packages/core/src/'
+    expect(findPathTokens(s).map((t) => [t.start, t.pathEnd, t.end])).toEqual([[2, 20, 20]])
+  })
+
+  it('目录口径的反向用例：单段、URL、文件路径不被目录截走', () => {
+    // 单段（正文里的 src/、/api/）误报面大，不认；~/ 一段就认（上面）
+    expect(hits('改了 src/ 和 test/ 下的文件')).toEqual([])
+    expect(hits('调用 /api/ 接口')).toEqual([])
+    // URL 内脏同文件规则：前字符是 / 一律拒
+    expect(hits('来源 https://x.com/a/b/ 不中')).toEqual([])
+    // 文件路径整条命中，不被前缀目录截走（目录正则回溯到 packages/core/src/ 后面紧跟 e，右边界拒）
+    expect(hits('看 packages/core/src/events.ts')).toEqual(['packages/core/src/events.ts'])
+    expect(hits('看 /Users/u/proj/a/b.md')).toEqual(['/Users/u/proj/a/b.md'])
+    // 同一句里目录和文件各是各的
+    expect(hits('在 docs/guide/ 下的 docs/guide/a.md')).toEqual(['docs/guide/', 'docs/guide/a.md'])
   })
 
   it('目录名带点时不截半截当文件链接（2026-10-29 实案：.simple-code 截成 .simple-co）', () => {
     // 扩展名上限 9 字符，「simple-co」正好 9 个：以前链接到不存在的
-    // /Users/u/proj/.simple-co
+    // /Users/u/proj/.simple-co。2026-12-02 目录认尾斜杠后，整条目录命中——
+    // 要紧的仍是**绝不半截**
     const dir = '/Users/u/proj/.simple-code/tmp/bottom-options/'
-    expect(hits(`全路径 ${dir}`)).toEqual([])
-    expect(findPathTokens(dir, 'abs')).toEqual([])
+    expect(hits(`全路径 ${dir}`)).toEqual([dir])
+    expect(findPathTokens(dir, 'abs').map((t) => dir.slice(t.start, t.end))).toEqual([dir])
     expect(hits('/Users/x/b.typescript 扩展名超长也不截')).toEqual([])
     // 同一目录下的文件照常整条命中
     expect(hits(`见 ${dir}final-wide.png`)).toEqual([`${dir}final-wide.png`])
@@ -124,6 +165,30 @@ describe('linkifyDom（markdown 管线用）', () => {
       '/Users/dev/Code/demo-project/scripts/agent_eval/eval_system_prompt_v2.zh.md',
     )
     expect(a?.previousSibling?.textContent).toBe('复制')
+  })
+
+  it('pre（abs 档）里 ~/ 也命中——bash 命令/输出里 ~/ 是真路径形态', () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<pre>cat ~/notes/目标清单.md</pre>'
+    linkifyDom(root)
+    expect(root.querySelector('pre a[data-open-path]')?.getAttribute('data-open-path')).toBe(
+      '~/notes/目标清单.md',
+    )
+  })
+
+  it('目录链接：行内 code 里相对目录、pre 里只认绝对目录', () => {
+    const root = document.createElement('div')
+    root.innerHTML =
+      '<p>产物 <code>.simple-code/tmp/poc-group-1202/docx-i18n/</code></p>' +
+      '<pre>ls /Users/dev/Code/demo/\ncd src/utils/</pre>'
+    linkifyDom(root)
+    const open = (sel: string) =>
+      Array.from(root.querySelectorAll(`${sel} a[data-open-path]`)).map((a) =>
+        a.getAttribute('data-open-path'),
+      )
+    expect(open('code')).toEqual(['.simple-code/tmp/poc-group-1202/docx-i18n/'])
+    // pre 里 src/utils/ 是相对形态，误报面大——与文件规则一致不认
+    expect(open('pre')).toEqual(['/Users/dev/Code/demo/'])
   })
 
   it('产物无 href——点击不会被 openLink 分支抢跑', () => {

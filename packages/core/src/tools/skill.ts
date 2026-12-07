@@ -48,7 +48,8 @@ export function listSkills(root: string): string[] {
   for (const [dir, src] of roots) {
     if (!existsSync(dir)) continue
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue
+      // 软链的 Dirent 不报 isDirectory；断链/指向文件的由下面 existsSync 滤掉
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
       const file = join(dir, entry.name, 'SKILL.md')
       if (!existsSync(file)) continue
       seen.set(entry.name, src) // 后进的（用户级）盖先前的

@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { lstatSync, readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -90,5 +90,23 @@ describe('skill 检索与 patch（两级覆盖）', () => {
       expect(String(e)).toContain(join(userHome, '.simple-code', 'skills', 'nope', 'SKILL.md'))
       expect(String(e)).toContain(join(project, '.simple-code', 'skills', 'nope', 'SKILL.md'))
     }
+  })
+
+  it('软链进来的 skill 目录照常列出与搜索（ln -s 别处的 skill 是常见装法）', async () => {
+    const real = join(project, 'elsewhere', 'dag-gen')
+    await mkdir(real, { recursive: true })
+    await writeFile(join(real, 'SKILL.md'), '---\ndescription: 生成工作流图\n---\n', 'utf8')
+    const skills = join(userHome, '.simple-code', 'skills')
+    await mkdir(skills, { recursive: true })
+    await symlink(real, join(skills, 'dag-gen'))
+    // 对照组：断链、指向普通文件的软链都不是 skill
+    await symlink(join(project, 'gone'), join(skills, 'broken'))
+    await writeFile(join(project, 'plain.md'), 'x', 'utf8')
+    await symlink(join(project, 'plain.md'), join(skills, 'to-file'))
+    expect(lstatSync(join(skills, 'dag-gen')).isSymbolicLink()).toBe(true) // 前提：真是软链
+    const out = listSkills(project)
+    expect(out.find((l) => l.startsWith('dag-gen'))).toContain('生成工作流图')
+    expect(searchSkills(project, '工作流图')).toContain('dag-gen')
+    expect(out.some((l) => l.startsWith('broken') || l.startsWith('to-file'))).toBe(false)
   })
 })

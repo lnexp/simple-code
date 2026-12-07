@@ -210,11 +210,7 @@ describe('composeWithAttachments', () => {
 
 describe('Finder/OS 拖路径提取（2026-11-09 翻案：Electron File.path）', () => {
   it('File 带 path 属性的收进路径列表', () => {
-    const files = [
-      { path: '/Users/x/a.md' },
-      { path: '/Users/x/b.png' },
-      {},
-    ]
+    const files = [{ path: '/Users/x/a.md' }, { path: '/Users/x/b.png' }, {}]
     expect(osFileDragPaths(files)).toEqual(['/Users/x/a.md', '/Users/x/b.png'])
   })
 

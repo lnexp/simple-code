@@ -12,7 +12,7 @@ import type { RegionSizes } from '../src/loop/regions.ts'
 import { relayHit, relaySave } from '../src/loop/relay-cache.ts'
 import { REPETITION_RECOVERY_PROMPT } from '../src/loop/repetition.ts'
 import type { StreamEvent } from '../src/loop/retry.ts'
-import { type LoopContext, type LoopDeps, run } from '../src/loop/run.ts'
+import { anchorOf, type LoopContext, type LoopDeps, run } from '../src/loop/run.ts'
 import { estimateMessageTokens } from '../src/loop/tokens.ts'
 import type { Tool, ToolContext, ToolOutput } from '../src/tools/types.ts'
 import { makePng, mulberry32 } from './make-png'
@@ -73,6 +73,8 @@ async function drive(options: {
   memory?: LoopDeps['memory']
   /** 上一轮 API 返回的真实 usage。预算判断以它为基线 */
   lastUsage?: Usage
+  /** 基线覆盖到的末尾消息指纹（跨 turn 从 usage_baseline 恢复的那些） */
+  usageAnchor?: string
   /** 覆盖 request.maxTokens。预算要给输出留出这么多 */
   maxTokens?: number
   /** 注入 deps.reloadSystem，观测卸载触发点有没有调它 */
@@ -116,6 +118,7 @@ async function drive(options: {
     ...(options.interject ? { interject: options.interject } : {}),
     ...(options.lastFinish ? { lastFinish: options.lastFinish } : {}),
     ...(options.lastUsage ? { lastUsage: options.lastUsage } : {}),
+    ...(options.usageAnchor ? { usageAnchor: options.usageAnchor } : {}),
   }
 
   const events: AgentEvent[] = []
@@ -683,6 +686,58 @@ describe('健壮性', () => {
     expect((results[2] as { output?: string }).output).toContain('轮询') // 合法轮询的出路
     // 熔断后 turn 不报废：模型还能看到 result 自行调整，后续正常收尾
     expect(h.events.some((e) => e.type === 'tool_error' && e.message.includes('死循环'))).toBe(true)
+  })
+
+  it('审批被拒的调用不计入熔断：被拒 ×2 + 批准后重发第 3 次正常执行', async () => {
+    // 2026-11-23 某项目 实单回归：起服务命令要走项目外 python 被审批拦了
+    // 两次（后台跑无人处理），用户点「我来审批，你可以继续」后模型重发
+    // 一字不差的命令——重发原文是命中同一张审批卡的唯一路径，却被「连续
+    // 3 次相同调用且结果一致」熔断。被拒的 result 是审批文案不是执行结果，
+    // 不能当「答案一样还在问」的证据
+    let executed = 0
+    const h = await drive({
+      rounds: [calls('t1'), calls('t2'), calls('t3')],
+      tools: [
+        fakeTool('bash', async () => {
+          executed++
+          if (executed <= 2)
+            return {
+              output: '审批被拒绝：要读项目外路径：/opt/py。当前无人处理审批，不是用户拒绝。',
+              exitCode: -1,
+              isError: true,
+            }
+          return { output: 'ok', exitCode: 0, isError: false }
+        }),
+      ],
+    })
+    expect(executed).toBe(3) // 第 3 次照常执行——被拒的不计数
+    const results = h.ctx.messages.filter((m) => m.role === 'tool').flatMap((m) => m.parts)
+    const outs = results.map((r) => (r as { output?: string }).output ?? '')
+    expect(outs.some((o) => o.includes('死循环'))).toBe(false)
+    expect(outs[2]?.startsWith('ok')).toBe(true) // 第 3 次成功（尾部带 bash 时间戳），无熔断无提醒
+  })
+
+  it('第 2 次完全相同调用：执行照常，result 附加一次性提醒', async () => {
+    // 熔断前的一次预警——模型在第 2 次后就有机会换路，而不是第 3 次撞熔断
+    // 才知道。第 1 次不打扰，第 3 次由 doomLoopGuard 拦（不重复提醒）
+    let executed = 0
+    const h = await drive({
+      rounds: [calls('t1'), calls('t2')],
+      tools: [
+        fakeTool('bash', async () => {
+          executed++
+          return { output: 'same', exitCode: 0, isError: false }
+        }),
+      ],
+    })
+    expect(executed).toBe(2)
+    const results = h.ctx.messages.filter((m) => m.role === 'tool').flatMap((m) => m.parts)
+    expect((results[0] as { output?: string }).output?.startsWith('same')).toBe(true) // 第 1 次无提醒（尾部带 bash 时间戳）
+    const second = (results[1] as { output?: string }).output ?? ''
+    expect(second).toContain('[SC 提示]')
+    expect(second).toContain('第 2 次发送完全相同的命令')
+    expect(second).toContain('第 3 次相同调用将被熔断')
+    expect(second.startsWith('same')).toBe(true) // 原输出在前，提醒附加在后
   })
 
   it('同调用但结果在变（合法轮询）：不熔断，三次都执行', async () => {
@@ -2367,6 +2422,30 @@ describe('上下文预算：真实 usage + 新增估算', () => {
 
       expect(m.cold.flat().length).toBeGreaterThan(0)
     })
+
+    it('拼装只取在场行：给了 inContextSummaries 就不全量读 summaries()', async () => {
+      // 大库全量读一次 40–140ms、每步拼装好几遍（2026-11-25 某项目 压测）。
+      // 退回 summaries() 渲染结果一样、测试照绿，只是悄悄变慢——所以数调用
+      let full = 0
+      const rows = [summary(0, 6)]
+      const m = spyMemory({
+        summaries: () => {
+          full++
+          return rows
+        },
+        inContextSummaries: () => rows,
+      })
+      const h = await drive({
+        messages: history(),
+        memory: m.memory,
+        rounds: [callsWith(400), says('好的')],
+      })
+
+      // 前提：拼装确实用上了摘要（塌缩了），且跑了不止一次拼装
+      expect(h.sent[0]?.messages.length).toBeLessThan(8)
+      expect(h.requests()).toBe(2)
+      expect(full).toBe(0)
+    })
   })
 })
 
@@ -2992,5 +3071,101 @@ describe('拒答透传（finish.refusal → error 事件，2026-09-27 欠账补�
   it('普通 stop 无 refusal：不 yield error', async () => {
     const h = await drive({ rounds: [says('好的')] })
     expect(h.events.filter((e) => e.type === 'error')).toHaveLength(0)
+  })
+})
+
+/**
+ * 跨 turn 的预算基线（usage_baseline）：ctx 每轮重建，`lastUsage` 不落库就
+ * 丢，新轮首请求的 currentUsage 退化成本地全量估算。6.2-sol 实测真实
+ * 276,598 被估成 455,243（1.65 倍），轮末第一句话就误触发 budget 压缩
+ * （2026-11-20 真机）。恢复基线 + 锚点后只估新增。
+ */
+describe('跨 turn 的预算基线（usage_baseline 恢复）', () => {
+  /** 密集 JSON：短字符、token 密度高，全量估算一定越过 1000 的窗口 */
+  const dense = (entries: number): string =>
+    JSON.stringify(Array.from({ length: entries }, (_, i) => ({ file: `a${i}.ts`, line: i })))
+
+  const history = (longText: string): Message[] => [
+    { role: 'user', parts: [{ type: 'text', text: longText }] },
+    { role: 'assistant', parts: [{ type: 'text', text: '好的' }] },
+    { role: 'user', parts: [{ type: 'text', text: '接着' }] },
+  ]
+
+  it('有基线：真实 300 + 锚点后新增，不触发卸载', async () => {
+    const m = spyMemory()
+    const longText = dense(400)
+    const longUser: Message = { role: 'user', parts: [{ type: 'text', text: longText }] }
+    const real = usage()
+    real.inputTokens = 300 // 窗口 1000、预算 900：真实只用了 300
+
+    await drive({
+      messages: history(longText),
+      memory: m.memory,
+      lastUsage: real,
+      usageAnchor: anchorOf(longUser),
+      rounds: [says('好的')],
+    })
+
+    expect(m.cold.flat().length).toBe(0)
+  })
+
+  it('对照：同样的历史没有基线 → 全量估算越过预算，触发卸载', async () => {
+    const m = spyMemory()
+    const longText = dense(400)
+
+    await drive({
+      messages: history(longText),
+      memory: m.memory,
+      rounds: [says('好的')],
+    })
+
+    expect(m.cold.flat().length).toBeGreaterThan(0)
+  })
+
+  it('锚点对图片内容归一化：发送时缩放不改指纹', () => {
+    // 库里存原图、发出时缩放（resizer）：指纹含 base64 的话，含图会话的
+    // 锚点跨 turn 永远匹配不上，等于没有基线
+    const original = anchorOf({
+      role: 'user',
+      parts: [
+        { type: 'text', text: '看图' },
+        { type: 'image', data: 'ORIGINAL_BASE64', mimeType: 'image/png' },
+      ],
+    })
+    const resized = anchorOf({
+      role: 'user',
+      parts: [
+        { type: 'text', text: '看图' },
+        { type: 'image', data: 'RESIZED_BASE64', mimeType: 'image/jpeg' },
+      ],
+    })
+    expect(resized).toBe(original)
+    // 文本不同仍要区分开，否则锚点会串到别的消息
+    expect(anchorOf({ role: 'user', parts: [{ type: 'text', text: '另一条' }] })).not.toBe(original)
+  })
+
+  it('锚点找不到（跨 turn 恢复、本 turn 还没发过请求）：不用基线，等同全量估算', async () => {
+    // 锚点找不到时不知道基线覆盖到哪：曾按 covers=0 把「旧真实值 + 全量估算」
+    // 叠起来（2026-11-30 评审探针：估算 518、基线 600 → 1118 > 预算 900，误卸）。
+    // 造一段全量估算压在预算内、基线 + 估算越过预算的历史——叠加就卸，不叠加不卸
+    let n = 10
+    while (estimateMessageTokens([{ type: 'text', text: dense(n) }]) < 500) n += 5
+    const messages = history(dense(n))
+    const estimated = messages.reduce((sum, msg) => sum + estimateMessageTokens(msg.parts), 0)
+    expect(estimated).toBeLessThan(900)
+    expect(600 + estimated).toBeGreaterThan(900)
+
+    const m = spyMemory()
+    const real = usage()
+    real.inputTokens = 600
+    await drive({
+      messages,
+      memory: m.memory,
+      lastUsage: real,
+      usageAnchor: 'not-in-history',
+      rounds: [says('好的')],
+    })
+
+    expect(m.cold.flat().length).toBe(0)
   })
 })

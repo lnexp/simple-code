@@ -70,9 +70,19 @@ function makeFakeBridgeDeps() {
         detach: () => calls.push({ folder, method: 'detach' }),
         requestReload: () => calls.push({ folder, method: 'requestReload' }),
         dispose: () => calls.push({ folder, method: 'dispose' }),
-        dispatchFromAgent: async (brief: string, owner: string, model?: string) => {
-          calls.push({ folder, method: `dispatch:${owner}:${brief}${model ? `:${model}` : ''}` })
-          return { ok: true as const, name: brief }
+        dispatchFromAgent: async (req: {
+          brief: string
+          owner: string
+          model?: string
+          origin?: string
+        }) => {
+          calls.push({
+            folder,
+            method: `dispatch:${req.owner}:${req.brief}${req.model ? `:${req.model}` : ''}${
+              req.origin ? `:origin=${req.origin}` : ''
+            }`,
+          })
+          return { ok: true as const, name: req.brief }
         },
         taskModels: async () => {
           calls.push({ folder, method: 'taskModels' })
@@ -89,6 +99,7 @@ function makeFakeBridgeDeps() {
         wakeFire: (owner: string) => {
           calls.push({ folder, method: `wakeFire:${owner}` })
         },
+        resendXResults: () => {},
       } as Fake
       made.set(folder, b)
       return b
@@ -126,6 +137,16 @@ describe('多根路由（router）', () => {
     ])
     const miss = await r.dispatchFromAgent({ root: '/w/none', brief: '调研', owner: '' })
     expect(miss.ok).toBe(false)
+    expect(
+      await r.dispatchFromAgent({
+        root: '/w/a',
+        brief: '跨查',
+        owner: '',
+        origin: '/w/assistant',
+      }),
+    ).toEqual({ ok: true, name: '跨查' })
+    // origin 透传（M2：router 丢了会退化成本地回调）
+    expect(calls.at(-1)).toEqual({ folder: '/w/a', method: 'dispatch::跨查:origin=/w/assistant' })
     // --model 原文透传到那个文件夹的 bridge（规则 14）；--models 同样按 root 找
     await r.dispatchFromAgent({ root: '/w/a', brief: '查', owner: '', model: 'm2' })
     expect(calls.at(-1)).toEqual({ folder: '/w/a', method: 'dispatch::查:m2' })

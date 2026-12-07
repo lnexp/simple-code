@@ -24,34 +24,34 @@ import {
 } from '../src/gateway-core.ts'
 import type { RobotItem, RobotTask } from '../src/robot-feed.ts'
 
-// 2026-11-17 第 0 期存档的真实事件（.simple-code/tmp/lark-ev-redeliver.ndjson）：
+// 2026-11-17 第 0 期存档的真实形态样本（.simple-code/tmp/lark-ev-redeliver.ndjson）：
 // 补投的 hi。字段形态以它为准——手写 fixture 想不到的切法才是坑（CLAUDE §6.2）
 const REAL_EVENT = {
   type: 'im.message.receive_v1',
-  event_id: '50b8b185b90deed1450555acf32e0d94',
+  event_id: '55555555555555555555555555555555',
   timestamp: '1794881239111',
-  id: 'om_x100b608f23ab0880de6b2ca9455d3ef',
-  message_id: 'om_x100b608f23ab0880de6b2ca9455d3ef',
+  id: 'om_x33333333333333333333333333333333',
+  message_id: 'om_x33333333333333333333333333333333',
   create_time: '1794881238573',
-  chat_id: 'oc_d4945b82bc20bacd27c1d081e8744aff',
+  chat_id: 'oc_11111111111111111111111111111111',
   chat_type: 'p2p',
   message_type: 'text',
-  sender_id: 'ou_b838587e53692159d71f74db54247a4d',
+  sender_id: 'ou_22222222222222222222222222222222',
   sender_type: 'user',
   content: 'hi',
 }
 
-// 同日 chat-messages-list 的真实条目（second，2026-11-17 10:18 本地）
+// 同日 chat-messages-list 的真实形态样本（id 已换假值；2026-11-17 10:18 本地）
 const REAL_HISTORY = {
-  chat_id: 'oc_d4945b82bc20bacd27c1d081e8744aff',
+  chat_id: 'oc_11111111111111111111111111111111',
   content: 'second',
   create_time: '2026-11-17 10:18',
   deleted: false,
-  message_id: 'om_x100b608fdb6b4ca4c0e6d11427d4a49',
+  message_id: 'om_x44444444444444444444444444444444',
   message_position: '1',
   msg_type: 'text',
   sender: {
-    id: 'ou_b838587e53692159d71f74db54247a4d',
+    id: 'ou_22222222222222222222222222222222',
     id_type: 'open_id',
     sender_type: 'user',
   },
@@ -59,12 +59,12 @@ const REAL_HISTORY = {
 }
 
 describe('事件与补读条目解析', () => {
-  it('真实事件：字段齐全，create_time 原样进 at', () => {
+  it('真实形态样本（id 已换假值）：字段齐全，create_time 原样进 at', () => {
     const m = eventToMsg(REAL_EVENT)
     expect(m).toEqual({
-      chat: 'oc_d4945b82bc20bacd27c1d081e8744aff',
-      from: 'ou_b838587e53692159d71f74db54247a4d',
-      id: 'om_x100b608f23ab0880de6b2ca9455d3ef',
+      chat: 'oc_11111111111111111111111111111111',
+      from: 'ou_22222222222222222222222222222222',
+      id: 'om_x33333333333333333333333333333333',
       text: 'hi',
       at: 1794881238573,
     })
@@ -79,8 +79,8 @@ describe('事件与补读条目解析', () => {
 
   it('补读条目：sender 嵌套、create_time 分钟精度解析为本地时刻', () => {
     const m = historyEntryToMsg(REAL_HISTORY)
-    expect(m?.id).toBe('om_x100b608fdb6b4ca4c0e6d11427d4a49')
-    expect(m?.from).toBe('ou_b838587e53692159d71f74db54247a4d')
+    expect(m?.id).toBe('om_x44444444444444444444444444444444')
+    expect(m?.from).toBe('ou_22222222222222222222222222222222')
     expect(m?.text).toBe('second')
     // 本地时区的 10:18，与 UTC epoch 无关（测试机时区不定，取时分断言）
     const d = new Date(m?.at ?? 0)
@@ -283,9 +283,9 @@ describe('文案', () => {
 })
 
 const REAL_EVENT_BYHand: FeishuMsg = {
-  chat: 'oc_d4945b82bc20bacd27c1d081e8744aff',
-  from: 'ou_b838587e53692159d71f74db54247a4d',
-  id: 'om_x100b608f23ab0880de6b2ca9455d3ef',
+  chat: 'oc_11111111111111111111111111111111',
+  from: 'ou_22222222222222222222222222222222',
+  id: 'om_x33333333333333333333333333333333',
   text: 'hi',
   at: Date.now() - 5 * 60_000,
 }

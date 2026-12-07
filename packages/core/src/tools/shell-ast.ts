@@ -213,7 +213,7 @@ const TOP_TYPES = new Set(['program', 'list', 'redirected_statement'])
 const SEQ_TYPES = new Set([...TOP_TYPES, 'compound_statement'])
 /** 自带一份当前目录的结构：子 shell、$( )、<( )，以及后面跟 `&` 的语句
  * （`cd a && b &` 整个在后台子 shell 里跑，cd 带不到 & 之后）。
- * 2026-10-30 审批复审：某真实项目 `(cd knowledge-server && mvn -s ../settings.xml …)`
+ * 2026-10-30 审批复审：某真实项目 `(cd server-demo && mvn -s ../settings.xml …)`
  * 曾因子 shell 里的 cd 一律判「之后算不出」弹卡 */
 const SCOPE_TYPES = new Set(['subshell', 'command_substitution', 'process_substitution'])
 const isAsync = (n: SyntaxNode): boolean => n.nextSibling?.type === '&'

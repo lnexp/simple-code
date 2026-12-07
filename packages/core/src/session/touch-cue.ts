@@ -167,9 +167,7 @@ export function loadTouchContext(folder: string): { repo: RepoIndex; entries: To
   } catch {
     paths = []
   }
-  const candidates = loadSelectorCandidates(folder).filter(
-    (c) => c.kind !== 'skill' && c.kind !== 'event',
-  )
+  const candidates = loadSelectorCandidates(folder).filter((c) => c.kind !== 'skill')
   return { repo: indexRepo(paths), entries: indexTouchEntries(candidates) }
 }
 

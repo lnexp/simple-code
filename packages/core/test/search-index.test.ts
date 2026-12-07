@@ -183,6 +183,67 @@ describe('syncSearchIndex + ftsSearch（真库）', () => {
   })
 })
 
+describe('ftsSearch 可见性边界（按轮的首个 step 落在哪个已合回段）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sc-fts-vis-'))
+  const db = openDb(join(dir, 'state.db'))
+  db.exec(SCHEMA)
+  const main = openSegment(db, '', dir) // (0, 50000]
+  const segA = openSegment(db, 'task-aaa', dir) // (50000, 100000]
+  const segB = openSegment(db, 'task-bbb', dir) // (100000, 150000]
+  const put = (turn: number, step: number, owner: string | null = null, text = 'boundarytoken') => {
+    db.run(
+      `INSERT INTO turns(id, started_at, owner) VALUES(?, '2026-01-01', ?) ON CONFLICT(id) DO NOTHING`,
+      turn,
+      owner,
+    )
+    db.run(`INSERT INTO steps(id, turn_id, started_at) VALUES(?, ?, '2026-01-01')`, step, turn)
+    db.run(
+      `INSERT INTO messages(turn_id, role, content_json, state, step_id, owner) VALUES(?, 'user', ?, 'live', ?, ?)`,
+      turn,
+      JSON.stringify({ role: 'user', parts: [{ type: 'text', text }] }),
+      step,
+      owner,
+    )
+  }
+  // 同一个词写在每一轮里，靠返回的轮号看谁可见。step id 在每段内递增（索引游标的假设）
+  put(10, main.ceil) // 主任务段的最后一个号（含），主任务的轮 owner 为 NULL
+  put(11, segA.floor + 1, 'task-aaa') // A 段首号
+  put(14, segA.floor + 10, 'task-aaa', 'unrelated') // 一轮两个 step：首号不是全库最小，词在第二个 step
+  put(14, segA.floor + 11, 'task-aaa')
+  put(12, segA.ceil, 'task-aaa') // A 段最后一个号（含）
+  put(13, segB.floor + 1, 'task-bbb') // B 段首号
+  put(15, segB.floor + 2, 'task-zzz') // 调用者自己的轮，落在没合回的 B 段
+  syncSearchIndex(db)
+  const turnsSeen = (owner: string) =>
+    ftsSearch(db, 'boundarytoken', 50, owner)
+      .map((h) => h.turn)
+      .sort((a, b) => a - b)
+
+  afterAll(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('段边界：floor 不含、ceil 含；段没合回就不可见，自己的轮永远可见', () => {
+    db.run(`UPDATE segments SET state = 'merged' WHERE id = ?`, segA.id)
+    // task-zzz：A 已合回 → 11、12、14；10 是主任务段（没合回）、13 在没合回的 B 段；15 是自己的
+    expect(turnsSeen('task-zzz')).toEqual([11, 12, 14, 15])
+    // 主任务（owner ''）：自己的轮 owner 为 NULL → 10 可见，A 已合回 → 11、12、14；13、15 在没合回的 B 段
+    expect(turnsSeen('')).toEqual([10, 11, 12, 14])
+  })
+
+  it('多段已合回：各段的轮都可见；不传 owner 不过滤', () => {
+    db.run(`UPDATE segments SET state = 'merged' WHERE id IN (?, ?)`, main.id, segB.id)
+    expect(turnsSeen('task-zzz')).toEqual([10, 11, 12, 13, 14, 15])
+    expect(turnsSeen('task-nobody')).toEqual([10, 11, 12, 13, 14, 15]) // 15 所在的 B 段此时已合回
+    expect(
+      ftsSearch(db, 'boundarytoken', 50)
+        .map((h) => h.turn)
+        .sort((a, b) => a - b),
+    ).toEqual([10, 11, 12, 13, 14, 15])
+  })
+})
+
 describe('runSearch：FTS 优先、0 命中回退老扫描（端到端）', () => {
   const root = mkdtempSync(join(tmpdir(), 'sc-runsearch-'))
   const turnsDir = join(root, '.simple-code/memory/turns')

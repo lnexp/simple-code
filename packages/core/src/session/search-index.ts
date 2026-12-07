@@ -161,16 +161,25 @@ export function ftsSearch(
 ): { turn: number; step: number }[] {
   const expr = matchExpr(query)
   if (expr === null) return []
-  // 一轮的 step 全在同一段（只在轮之间切段），按轮的首个 step 定段
+  // 一轮的 step 全在同一段（只在轮之间切段），按轮的首个 step 定段。
+  // 首个 step 号对整张 steps 聚合一次（MATERIALIZED 防止被内联回相关子查询）：
+  // steps 没有 turn_id 索引，原写法在每个（候选行 × 已合回段）上各全表扫两遍
+  // MIN——2026-11-25 某项目（steps 8.1 万行、253 候选、297 段）同一查询
+  // 164–266s，聚合版 76–117ms，同一读事务快照内 75 行逐行一致
+  // （note fts-search-visibility-fullscan）
+  const withFirstStep =
+    owner === undefined
+      ? ''
+      : 'WITH fs AS MATERIALIZED (SELECT turn_id, MIN(id) AS m FROM steps GROUP BY turn_id)'
   const visible =
     owner === undefined
       ? ''
       : `AND (turn_no IN (SELECT id FROM turns WHERE owner IS ?)
-              OR EXISTS (SELECT 1 FROM segments g WHERE g.state = 'merged'
-                         AND (SELECT MIN(s.id) FROM steps s WHERE s.turn_id = turn_no) > g.step_floor
-                         AND (SELECT MIN(s.id) FROM steps s WHERE s.turn_id = turn_no) <= g.step_ceil))`
+              OR EXISTS (SELECT 1 FROM fs, segments g
+                         WHERE fs.turn_id = turn_no AND g.state = 'merged'
+                         AND fs.m > g.step_floor AND fs.m <= g.step_ceil))`
   const rows = db.all<{ turn_no: number; step_no: number }>(
-    `SELECT turn_no, step_no FROM search_fts WHERE search_fts MATCH ? ${visible}
+    `${withFirstStep} SELECT turn_no, step_no FROM search_fts WHERE search_fts MATCH ? ${visible}
      ORDER BY bm25(search_fts), rowid LIMIT ?`,
     expr,
     ...(owner === undefined ? [] : [owner === '' ? null : owner]),

@@ -40,7 +40,7 @@ const definitionOf = (config: BashConfig, env: NodeJS.ProcessEnv): ToolDefinitio
     '【审批】路径出工作区弹卡（读写同权附「始终允许」，家/根过宽不给）；~/.simple-code 子树与项目内全放（.env 不例外）；memory 写与审批配置 approval.json 写恒拒。' +
     '命令维：sudo 恒拒；askCommands 配置的命令（用户级 ~/.simple-code/ 与项目级 .simple-code/，含私有 CLI，如 appctl workloads apply）拦下问询、denyCommands 拒。APPLY_PATCH 的 heredoc 逐路径过审，WAKE --until-ok 内层命令递归过审。被拒时如实转告用户、说明需要什么，不要换写法绕。网络命令与 $()/解释器不单独拦（2026-11-05 拆层拍板：默认全放、要拦自己配）：出网写、发布（git push、gh release 等）仍须按 AGENTS.md 先获批准，不要因「会弹卡」放松。\n' +
     '【网络】"$SIMPLE_CODE_WEBFETCH" <url>（HTML 转 markdown，可接管道）；"$SIMPLE_CODE_WEBSEARCH" <query>。\n' +
-    '【自查】查 SC 自身运作（上下文分区/记忆/审批/排障）：grep "<关键词>" "$SIMPLE_CODE_DOC"。\n' +
+    '【自查】查 SC 自身运作（上下文分区/记忆/审批/排障/迁移）：grep "<关键词>" "$SIMPLE_CODE_DOC"。\n' +
     // LSP 命令格式按注入条件拼（2026-09-17 两次拍板）：env 里有桥才写这段——
     // 描述与实际能力永远一致。分工与 APPLY_PATCH 对齐（v2）：system prompt
     // 的工具约定管「该用哪个」（分流句+语言无关在那边），这里只留命令格式

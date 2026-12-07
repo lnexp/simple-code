@@ -150,7 +150,7 @@ describe('bash / 参数校验', () => {
   it('写成 description（glm 照官方 Bash 工具参数名，真实项目入参）算带了，不提醒', async () => {
     const bash = createBashTool(config)
     const r = await bash.execute(
-      { command: 'echo ok', description: '定位 writeChunk 所在测试文件', timeout: 15 },
+      { command: 'echo ok', description: '定位 parseChunk 所在测试文件', timeout: 15 },
       ctx(),
     )
     expect(r.output).toBe('ok\n')

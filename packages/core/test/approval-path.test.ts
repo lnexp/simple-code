@@ -235,7 +235,7 @@ describe('.. 按当前目录与真实路径解析', () => {
   })
 })
 
-/** 2026-10-30 审复发端：`(cd knowledge-server && mvn … > ../.simple-code/tmp/x.log)`
+/** 2026-10-30 审复发端：`(cd server-demo && mvn … > ../.simple-code/tmp/x.log)`
  * 这类——子 shell 里的 cd 曾一律当「之后算不出」 */
 describe('子 shell、$( )、<( )、后台语句：cd 只在里面生效', () => {
   it('里面：相对路径按 cd 后的目录算', () => {

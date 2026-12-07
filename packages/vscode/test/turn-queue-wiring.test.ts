@@ -69,6 +69,7 @@ function fakeSession(opts: {
     presetState: () => ({ current: undefined, available: [] }),
     summarizeIdle: async () => false,
     summaryDebt: () => false,
+    seal: () => {},
     close: async () => {
       log.push(`close:${id}`)
     },
@@ -276,7 +277,7 @@ describe('排队发送·任务', () => {
     const h = await runningTask()
     h.bridge.handle({ type: 'turnQueueAdd', text: '接着', task: '甲' })
     await settleN()
-    expect(h.texts(h.queueView().tasks['甲'])).toEqual(['接着'])
+    expect(h.texts(h.queueView().tasks.甲)).toEqual(['接着'])
     expect(h.texts(h.queueView().main)).toEqual([])
     const before = h.posted.length
     h.task.finish()
@@ -298,7 +299,7 @@ describe('排队发送·任务', () => {
     h.bridge.handle({ type: 'task_stop', name: '甲' })
     await settleN()
     expect(h.taskSent).toHaveLength(1)
-    expect(h.queueView().tasks['甲']?.paused).toBe(true)
+    expect(h.queueView().tasks.甲?.paused).toBe(true)
     h.bridge.handle({ type: 'task_send', task: '甲', text: '继续' })
     await settleN()
     h.task.finish()
@@ -310,7 +311,7 @@ describe('排队发送·任务', () => {
     const h = await runningTask()
     h.bridge.handle({ type: 'turnQueueAdd', text: '接着', task: '甲' })
     await settleN()
-    expect(h.texts(h.queueView().tasks['甲'])).toEqual(['接着'])
+    expect(h.texts(h.queueView().tasks.甲)).toEqual(['接着'])
     h.bridge.handle({ type: 'task_close', name: '甲' })
     await settleN(20)
     expect(h.queueView().tasks).toEqual({})

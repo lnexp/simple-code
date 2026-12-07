@@ -113,6 +113,8 @@ function setup(opts?: {
   state?: string
   target?: { folder: string; owner: string }
   history?: Record<string, unknown>
+  /** 助手 folder（gateway-main 经 readAssistantFolder 注入 hub 的同款依赖） */
+  assistant?: string
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'sc-gw-'))
   const files = {
@@ -163,7 +165,13 @@ function setup(opts?: {
     onCardAction: (c) => hub.onCardAction(c),
     log: () => {},
   })
-  const hub = createGatewayHub({ server, feishu, stateFile: files.state, log: () => {} })
+  const hub = createGatewayHub({
+    server,
+    feishu,
+    stateFile: files.state,
+    log: () => {},
+    assistantFolder: opts?.assistant ?? null,
+  })
   server.onHub({
     onHello: () => {},
     onStatus: (pid, st) => hub.onStatus(pid, st),
@@ -716,6 +724,58 @@ describe('推送开关与轮末推送', () => {
     appendFileSync(r.files.events, `${ev({ content: '/列表' })}\n`)
     await until(() => r.cards().some((c) => JSON.stringify(c).includes('推送：关')))
   })
+
+  it('3q 助手轮选择性推送（12-07）：助手主任务 done 无〔待回复〕不推；带标记推且旧的无标记条目不补推；error 照推；派发任务与普通 folder 不受影响', async () => {
+    const ASSISTANT_DIR = '/Users/xx/Code/assistant'
+    const r = setup({ assistant: ASSISTANT_DIR })
+    rigs.push(r)
+    await r.server.listen()
+    const w = fakeWindow(r.files.sock)
+    windoz.push(w)
+    w.hello(1)
+    const st = statusOf()
+    w.status(st)
+
+    type TurnEndItem = Extract<GatewayStatus['items'][number], { kind: 'done' | 'error' }>
+    const done = (key: string, over: Partial<TurnEndItem> = {}): TurnEndItem => ({
+      kind: 'done',
+      key,
+      folder: FOLDER,
+      task: null,
+      headline: 'h',
+      detail: '',
+      text: 't',
+      seen: false,
+      ...over,
+    })
+
+    // a. 助手主任务 done、text 末尾无〔待回复〕 → 不推手机
+    const a1 = done('kq1', { folder: ASSISTANT_DIR, text: '助手轮的结论一（无需回复）' })
+    w.status({ ...st, items: [a1] })
+    await new Promise((res) => setTimeout(res, 400))
+    expect(r.said().some((t) => t.includes('助手轮的结论一'))).toBe(false)
+
+    // b. 同 folder 主任务 done、text 末尾带〔待回复〕 → 推；a1 不补推（key 已记）
+    const a2 = done('kq2', { folder: ASSISTANT_DIR, text: '助手轮的结论二\n〔待回复〕' })
+    w.status({ ...st, items: [a1, a2] })
+    await until(() => r.cardHas('助手轮的结论二'))
+    expect(r.said().some((t) => t.includes('助手轮的结论一'))).toBe(false)
+
+    // c. 助手主任务 error → 照推（不过滤）
+    const a3 = done('kq3', { folder: ASSISTANT_DIR, kind: 'error', text: '助手轮出错了' })
+    w.status({ ...st, items: [a1, a2, a3] })
+    await until(() => r.cardHas('助手轮出错了'))
+
+    // d. 普通 folder 的 done 照推（回归）
+    const a4 = done('kq4', { text: '普通目录的结论' })
+    w.status({ ...st, items: [a1, a2, a3, a4] })
+    await until(() => r.cardHas('普通目录的结论'))
+
+    // e. 助手派出去的调查任务（owner 非空）照推
+    const a5 = done('kq5', { folder: ASSISTANT_DIR, owner: 'task-x', text: '派发调查的结论' })
+    w.status({ ...st, items: [a1, a2, a3, a4, a5] })
+    await until(() => r.cardHas('派发调查的结论'))
+  })
 })
 
 describe('网关命令', () => {
@@ -1119,7 +1179,7 @@ describe('审批（第 2 期 A1）', () => {
       key: 'toolu_1',
       folder: FOLDER,
       task: null,
-      command: 'grep -rn x ~/Code/claude-code-main/src',
+      command: 'grep -rn x ~/Code/cc-main/src',
       reason: '项目外路径',
       expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
       canAllow: true,
@@ -1130,7 +1190,7 @@ describe('审批（第 2 期 A1）', () => {
     await until(() => r.cardHas('等你批准'))
     await until(() => r.cardHas('拒绝理由（可不填）'))
     await until(() => r.cardHas('也可长按回复：批 / 拒 / 拒 理由'))
-    const mid = r.idOf('grep -rn x ~/Code/claude-code-main/src')
+    const mid = r.idOf('grep -rn x ~/Code/cc-main/src')
     await until(() => r.hub.hasApprovalBinding(mid))
 
     // 回复「批」→ allow 到窗口

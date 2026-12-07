@@ -57,9 +57,10 @@ const state: ToWebview = {
   effort: null,
   effortOverridden: false,
   presets: [],
-  approvalOn: true,
+  attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
 }
 
 describe('代码块复制接线', () => {

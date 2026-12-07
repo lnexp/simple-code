@@ -137,7 +137,7 @@ describe('排队发送：取消与归属', () => {
     expect(v.tasks).toEqual({})
     s.busy.set('o1', true)
     s.q.add('o1', '任2')
-    expect(s.q.view(s.nameOf).tasks['任务一']?.items.map((x) => x.text)).toEqual(['任2'])
+    expect(s.q.view(s.nameOf).tasks.任务一?.items.map((x) => x.text)).toEqual(['任2'])
   })
 
   it('drop 丢掉任务的队列；翻不出名字的 owner 不进快照', () => {

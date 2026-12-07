@@ -430,7 +430,8 @@ describe('AGENTS.md', () => {
     expect(none).toContain('代价可恢复的问题不加机制')
     expect(none).toContain('别拿印象当事实')
     // 求证降级链（2026-09-23）：core 行为，无条件在场，顺序记忆→代码→问用户
-    expect(withBoth).toContain('先查记忆（memory 的 turns、note、event、lesson')
+    expect(withBoth).toContain('先查记忆（memory 的 turns、note、lesson')
+    expect(withBoth).not.toContain('note、event、lesson')
     expect(withBoth).toContain('与 skill（该怎么做）')
     expect(none).toContain('两步都过仍无法确定的，停下来问用户')
     expect(none).toContain('或不确定该怎么做时查用（求证链的第一步）')
@@ -468,17 +469,35 @@ describe('AGENTS.md', () => {
     // 主流 agent 的 LSP 查询工具默认都关。只留 LSP 真比 grep 强的场景
     expect(withAll).toContain('重命名、改签名前查全部引用用 "$SIMPLE_CODE_LSP" refs')
     expect(withAll).not.toContain('优先于 grep')
-    expect(withAll).toContain('④事件归档：压缩点由 archiver 自动按事归档')
-    // 2026-10-22 两条日常纪律（reflection 首跑产出）：撞到即订正、做完即闭环
+    // 2026-12-04 停用事件归档：④与 progress 闭环引导不再进 system prompt
+    expect(withAll).not.toContain('④事件归档')
+    // 2026-10-22 日常纪律（reflection 首跑产出）：撞到即订正
     expect(withAll).toContain('recall/search 撞到内容与现实矛盾的条目')
-    expect(withAll).toContain('完成某 event 挂账的下一步时，当场 progress 闭环一行')
+    expect(withAll).not.toContain('完成某 event 挂账的下一步时')
     expect(withAll).not.toContain('$SIMPLE_CODE_LESSON')
     expect(withAll).toContain('note 统一记录/教训/原则/目标/词条："$SIMPLE_CODE_NOTE" read <name>')
-    expect(withAll).toContain('以 git、notes 与 events 为准')
-    // 没注入的环境：DOC 不指路、不教 LSP、不提事件归档——说了就是误导
+    expect(withAll).toContain('以 git、notes 为准')
+    expect(withAll).not.toContain('与 events 为准')
+    // 没注入的环境：DOC 不指路、不教 LSP——说了就是误导
     expect(none).not.toContain('$SIMPLE_CODE_DOC')
     expect(none).not.toContain('SIMPLE_CODE_LSP')
     expect(none).not.toContain('④事件归档')
+  })
+
+  it('停用事件档案常驻段（2026-12-04）：磁盘有旧档、bin 也注入，system 也不带 event 引导', async () => {
+    const system = await systemAfterRound(
+      async (dir) => {
+        await mkdir(join(dir, '.simple-code/events'), { recursive: true })
+        await writeFile(
+          join(dir, '.simple-code/events/old-campaign.md'),
+          '---\nname: old-campaign\n---\n正文',
+          'utf8',
+        )
+      },
+      { SIMPLE_CODE_EVENT: '/x/event.js' },
+    )
+    expect(system).not.toContain('历史事件档案')
+    expect(system).not.toContain('old-campaign')
   })
 
   it('**对照：AGENTS.md 读不动（是个目录）也不炸**', async () => {

@@ -20,8 +20,10 @@ describe('存根形态快照（unloadMessage × isStubMessage 对拍）', () => 
     // unloadPart 只裁 tool_result.output / tool_call.command，text/reasoning
     // 一律原样穿过——「已卸载 step 的对话文字还在场」是设计，lean 滤它们
     // 靠 unloadedSteps 身份判据，不靠文本形态
-    const samples = realSamples()
-    expect(samples.length).toBeGreaterThanOrEqual(20)
+    const { samples, fromDb } = realSamples()
+    // ≥20 / ≥5 是给真库的门槛；合成回落只有 2 条，拿真库的尺子量它必红
+    // （worktree/CI 复现过）——合成分支只要求对拍本身跑不空，见尾部 withTool
+    if (fromDb) expect(samples.length).toBeGreaterThanOrEqual(20)
     let withTool = 0
     for (const [label, m] of samples) {
       const stub = unloadMessage(m, {
@@ -49,11 +51,13 @@ describe('存根形态快照（unloadMessage × isStubMessage 对拍）', () => 
         expect(isStubMessage(stub), `${label} 的存根没被认出`).toBe(true)
       } else expect(stub).toEqual(m)
     }
-    expect(withTool).toBeGreaterThanOrEqual(5) // 样本里得真有 tool I/O
+    // 真库 ≥5；合成 ≥1——synth-tool 必须真被裁到，synth-text 原样穿过
+    // （循环内 toEqual 断言保证）
+    expect(withTool).toBeGreaterThanOrEqual(fromDb ? 5 : 1)
   })
 })
 
-function realSamples(): [string, Message][] {
+function realSamples(): { samples: [string, Message][]; fromDb: boolean } {
   if (existsSync('.simple-code/memory/state.db')) {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { DatabaseSync } = require('node:sqlite')
@@ -65,19 +69,33 @@ function realSamples(): [string, Message][] {
       )
       .all() as { id: number; content_json: string }[]
     conn.close?.()
-    return rows.map((r) => [`db#${r.id}`, JSON.parse(r.content_json) as Message])
+    return {
+      samples: rows.map((r) => [`db#${r.id}`, JSON.parse(r.content_json) as Message]),
+      fromDb: true,
+    }
   }
   // 合成回落（CI）：覆盖三种 part 形态
-  return [
-    ['synth-text', { role: 'user', parts: [{ type: 'text', text: '一整段够长的正文内容……' }] }],
-    [
-      'synth-tool',
-      {
-        role: 'tool',
-        parts: [
-          { type: 'tool_result', toolCallId: 'c1', output: '总用量 100\ndata……', isError: false },
-        ],
-      },
-    ],
-  ] as [string, Message][]
+  return {
+    samples: [
+      ['synth-text', { role: 'user', parts: [{ type: 'text', text: '一整段够长的正文内容……' }] }],
+      [
+        'synth-tool',
+        {
+          role: 'tool',
+          parts: [
+            // 够长才真裁得到：clipOutput 最后一道守卫「产物短于原文」——
+            // 通知本身 ~40 字符，短于它的输出裁完反而更长，原样放行
+            {
+              type: 'tool_result',
+              toolCallId: 'c1',
+              output:
+                '总用量 100\n-rw-r--r-- 1 staff 1234 12月 1 08:00 a.json\n-rw-r--r-- 1 staff 567 12月 1 08:01 b.json\n-rw-r--r-- 1 staff 89 12月 1 08:02 c.json',
+              isError: false,
+            },
+          ],
+        },
+      ],
+    ] as [string, Message][],
+    fromDb: false,
+  }
 }

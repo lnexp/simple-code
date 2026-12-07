@@ -1,5 +1,5 @@
-import type { Effort, ImageInput, ModelRef } from '@simple-code/core'
 import { existsSync } from 'node:fs'
+import type { Effort, ImageInput, ModelRef } from '@simple-code/core'
 import {
   type AgentEvent,
   type ApprovalAsk,
@@ -19,6 +19,7 @@ import {
   wrapGoalBrief,
   writeTaskManifest,
 } from '@simple-code/core'
+import type { XtaskResultUp } from '@simple-code/core/src/session/task-endpoint.ts'
 import {
   type ChatItem,
   type ChatView,
@@ -109,6 +110,9 @@ type TaskDeps = {
   /** 有任务回调投给了主任务（task-trunk 规则 12）：bridge 在主任务空闲时取走、
    *  刷新主视图；在跑时 loop 下一个请求前自己取 */
   pokeMain?: () => void
+  /** 跨项目回执上行（M2）：manifest 有 origin 的任务结束发网关。不传/
+   *  false = 网关不在——回调保持 pending，连上时 retryXCallbacks 重发 */
+  xtaskPost?: (x: XtaskResultUp) => Promise<boolean>
   /** 一轮结束（runLoop finally 最后）：排队发送据结局决定发下一条还是暂停
    *  （turn-queue.ts）。主任务那边是 bridge send 的 finally，同一个口径 */
   turnEnded?: (owner: string, end: TurnEnd['end']) => void
@@ -162,6 +166,8 @@ type Run = {
    *  不持久化哲学）：轮结束投递「回复」回调唤醒 parent。用户 UI 手打的
    *  轮不置位、维持静默（callback 一次性只管首轮，规则 12） */
   agentTouched?: boolean
+  /** 跨项目回执未送达网关的暂存（M2，内存态）：网关连回时原样重发 */
+  xPending?: { status: string; reply: string } | undefined
   /** 用户参与过（manifest.userTouched 的内存镜像 + send 时置位）：
    *  robot 完成提醒只对它弹——agent 派、无人参与的任务静默回调主任务 */
   userTouched?: boolean
@@ -397,6 +403,12 @@ export function createTaskCenter(deps: TaskDeps) {
             ? '回复'
             : '完成')
     r.agentTouched = false
+    // 跨项目任务（M2）：不走本目录信箱，发网关；ack 没回来不算完——
+    // manifest.callback 保持 pending，网关连回时 retryXCallbacks 重发
+    if (r.manifest.origin !== undefined && deps.xtaskPost !== undefined) {
+      sendXResult(r, status, over?.reply ?? r.lastText)
+      return
+    }
     r.manifest = { ...r.manifest, callback: 'done' }
     // 关闭中不写：close 收尾会删 manifest，这里写回去任务就「复活」了
     if (r.status !== 'closing') writeTaskManifest(deps.folder, r.manifest)
@@ -405,6 +417,28 @@ export function createTaskCenter(deps: TaskDeps) {
       r.manifest.parent ?? '',
       taskResultText(r.name, status, over?.reply ?? r.lastText, r.manifest.goal === true),
     )
+  }
+
+  /** 跨项目任务的回执发网关（M2）。失败留在 r.xPending，重试原样重发 */
+  const sendXResult = (r: Run, status: string, reply: string): void => {
+    const origin = r.manifest.origin
+    if (origin === undefined || deps.xtaskPost === undefined) return
+    r.xPending = { status, reply }
+    void deps.xtaskPost({ folder: deps.folder, origin, task: r.name, status, reply }).then((ok) => {
+      logRun({ ev: 'xtask_result', folder: deps.folder, task: r.name, ok })
+      if (!ok || r.xPending?.status !== status) return // 新结果覆盖或没送达
+      r.xPending = undefined
+      r.manifest = { ...r.manifest, callback: 'done' }
+      if (r.status !== 'closing') writeTaskManifest(deps.folder, r.manifest)
+    })
+  }
+
+  /** 网关（重）连上（M2，bridge.resendXResults）：未送达的跨项目回执重发 */
+  const retryXCallbacks = (): void => {
+    for (const r of runs.values()) {
+      if (r.xPending === undefined) continue
+      sendXResult(r, r.xPending.status, r.xPending.reply)
+    }
   }
 
   /** 跑一轮。text = 本轮输入（第一轮带分身框架句）。轮与轮之间 idle 等输入 */
@@ -603,9 +637,12 @@ export function createTaskCenter(deps: TaskDeps) {
       turnErrors: [],
       usage: { contextTokens: 0, lastTiming: null },
       // 持久化的值守态读回（owner 键，2026-11-04）——不依赖 session 建
-      // 立：任务恢复是惰性的，卡在快照上就能对值守。无记录默认拒绝
-      // （2026-11-05 拍板：子任务不该用审批卡打扰用户）
-      attendance: deps.attendanceStore?.get(manifest.owner) ?? 'unattended',
+      // 立：任务恢复是惰性的，卡在快照上就能对值守。无记录按谁开的分
+      // （2026-12-01 用户拍板：用户开的默认询问，agent 派的默认拒绝）；
+      // 老 manifest 没有 via = 保持拒绝，不回溯
+      attendance:
+        deps.attendanceStore?.get(manifest.owner) ??
+        (manifest.via === 'user' ? 'attended' : 'unattended'),
       userTouched: manifest.userTouched === true,
     })
   }
@@ -632,6 +669,12 @@ export function createTaskCenter(deps: TaskDeps) {
   const forking = new Set<string>()
   const nameOf = (brief: string): string => brief.split('\n', 1)[0]?.slice(0, 20).trim() || '任务'
   const taken = (name: string): boolean => runs.has(name) || forking.has(name)
+  /** 名字对不上时带上现有名：agent 常拿任务书整行首行（名字只取前 20 字）或
+   *  自己改写的说法续派（2026-11-17~26 七次），给了名单下一次就能发对 */
+  const unknownTask = (name: string): string => {
+    const names = [...runs.keys()].map((n) => `「${n}」`).join('')
+    return `没有任务「${name}」；${names === '' ? '当前没有任务' : `现有任务：${names}`}`
+  }
 
   /** 改任务名（显示用，2026-11-09）：runs 以名为键，迁键 + manifest 落盘 +
    *  推快照，webview 的快照守卫按「旧名消失」迁移选中态。owner/行/段不动。
@@ -685,23 +728,29 @@ export function createTaskCenter(deps: TaskDeps) {
 
   /** agent 派任务（规则 11，$SIMPLE_CODE_TASK）：同名不拒、自动编号——agent 一次
    *  派几个首行相近的任务是常态，拒了它只会换个写法重派。返回实际任务名。
-   *  choice = --model 选中的 taskModels 项（规则 14），省略 = 配置默认 */
+   *  choice = --model 选中的 taskModels 项（规则 14），省略 = 配置默认。
+   *  parent/origin 二选一（M2）：本地派发回调给 owner 会话；跨项目派发
+   *  （origin）回执走网关，不登记本地回调对象 */
   const dispatchUnique = async (
     brief: string,
-    parent: string,
-    choice?: TaskChoice,
-    lean?: boolean,
-    goal?: true,
+    opts: {
+      parent?: string
+      choice?: TaskChoice
+      lean?: true
+      goal?: true
+      origin?: { folder: string; owner: string }
+    },
   ): Promise<{ name: string } | { error: string }> => {
     const base = nameOf(brief)
     let name = base
     for (let i = 2; taken(name); i++) name = `${base} ${i}`
     const error = await dispatchNamed(name, brief, {
       via: 'agent',
-      parent,
-      ...(choice ? { choice } : {}),
-      ...(lean ? { lean: true } : {}),
-      ...(goal ? { goal: true } : {}),
+      ...(opts.parent !== undefined ? { parent: opts.parent } : {}),
+      ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+      ...(opts.choice ? { choice: opts.choice } : {}),
+      ...(opts.lean ? { lean: true } : {}),
+      ...(opts.goal ? { goal: true } : {}),
     })
     return error === null ? { name } : { error }
   }
@@ -729,6 +778,8 @@ export function createTaskCenter(deps: TaskDeps) {
   type OpenOpts = {
     via: 'user' | 'agent'
     parent?: string
+    /** 跨项目派发（M2）：助手目录 + 回执去向。有它的任务回调走网关 */
+    origin?: { folder: string; owner: string }
     awaitingFirstMessage?: true
     choice?: TaskChoice
     /** --lean（2026-11-03）：精简上下文——只保常驻+floor+live，压缩=硬切 */
@@ -754,10 +805,13 @@ export function createTaskCenter(deps: TaskDeps) {
       manifest = await retryLocked(() =>
         createTask(deps.folder, name, {
           ...(register ? { parent } : {}),
+          ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
           ...(opts.awaitingFirstMessage ? { awaitingFirstMessage: true } : {}),
           ...(opts.goal ? { goal: true } : {}),
           // 用户开的任务用户自己会看 robot 总览；完成提醒本来面向的就是它
           ...(via === 'user' ? { userTouched: true } : {}),
+          // 审批默认值守按谁开的分（恢复处读，2026-12-01 用户拍板）
+          ...(via !== undefined ? { via } : {}),
         }),
       )
     } catch (error) {
@@ -795,9 +849,10 @@ export function createTaskCenter(deps: TaskDeps) {
       notices: [],
       turnErrors: [],
       usage: { contextTokens: 0, lastTiming: null },
-      // 2026-11-05 拍板：子任务默认拒绝审批——审批卡不找用户，
-      // 算不出的就按「无人处理」拒（想人工值守，任务卡上切「询问」）
-      attendance: 'unattended',
+      // 2026-12-01 用户拍板（改 2026-11-05 的一刀切）：默认值守按谁开的分——
+      // 用户开的任务默认弹卡询问（想静默去任务卡切「无人值守」），agent 派
+      // 的照旧拒绝，审批卡不找用户
+      attendance: via === 'user' ? 'attended' : 'unattended',
       ...(opts.choice ? { choice: opts.choice } : {}),
     }
     runs.set(name, run)
@@ -829,7 +884,7 @@ export function createTaskCenter(deps: TaskDeps) {
     via?: 'agent',
   ): string | null => {
     const r = runs.get(name)
-    if (!r) return `没有任务「${name}」`
+    if (!r) return unknownTask(name)
     if (r.status === 'closing') return `任务「${name}」正在关闭，不能再发消息`
     if (via === 'agent') {
       // 观测补全（2026-11-05）：task_send 此前不写 runlog，续派是盲区
@@ -996,9 +1051,17 @@ export function createTaskCenter(deps: TaskDeps) {
    * 摘要连续失败 3 次 → 照样收尾 + runlog 记一行。只写自己的行和段表，
    * 不等任何会话静止（task-trunk 规则 8）
    */
-  const close = async (name: string): Promise<TaskOutcome> => {
+  const close = async (name: string, source: 'ui' | 'reopen' | 'auto'): Promise<TaskOutcome> => {
     const r = runs.get(name)
-    if (!r) return { ok: false, error: `没有任务「${name}」` }
+    if (!r) {
+      // 幂等清条：runs 里没有 = 任务实际不存在（已收尾/外部 finalize），
+      // UI 上还有条说明那份任务快照被丢弃过（detach 状态或 folder 过滤，
+      // 2026-11-24 真机：close 成功推送丢失，切回面板 rehydrate 空守卫没补推，
+      // 残条可点）。别把「查无此任务」当关闭失败弹 fatal——推一次真值，
+      // UI 对齐现实（与 manifest ENOENT 清条同一原则，t21985）
+      postTasks()
+      return { ok: true }
+    }
     // 幂等：已经在关了就无事可做（双击是正常输入，不是错误）
     if (r.status === 'closing') return { ok: true }
     // manifest 已不在 = 任务实际已收尾（数据已合回、manifest 已删——
@@ -1018,6 +1081,9 @@ export function createTaskCenter(deps: TaskDeps) {
       await r.sessionP?.then((s) => s?.interrupt('task_close')).catch(() => {})
       const session = (await r.sessionP) ?? null
       const flipped = flipTaskLive(deps.folder, r.manifest.owner)
+      // 关了不会再续接：末轮 aborted/error（边跑边关必中）也要摘，不然带着
+      // 欠账合回（note task-close-aborted-tail-unsummarized）
+      session?.seal()
       let rounds = 0
       let failures = 0
       let debt = false
@@ -1051,6 +1117,7 @@ export function createTaskCenter(deps: TaskDeps) {
         ev: 'task_close',
         folder: deps.folder,
         task: name,
+        source,
         owner: r.manifest.owner,
         ms: Date.now() - t0,
         rounds,
@@ -1128,6 +1195,7 @@ export function createTaskCenter(deps: TaskDeps) {
     stop,
     rename,
     pullSet,
+    retryXCallbacks,
     states,
     /** 桌面机器人的现状（关闭中的不算——马上就没了） */
     robotViews: (): RobotTaskView[] =>
@@ -1140,12 +1208,16 @@ export function createTaskCenter(deps: TaskDeps) {
           startedAt: r.startedAt ?? null,
           lastTurn: r.lastTurn ?? null,
           userTouched: r.userTouched === true,
+          // --all 的最近一句（M2）：taskSendList 同款算法，随 status 推送
+          lastLine: r.lastText.split('\n', 1)[0]?.slice(0, 120) ?? '',
         })),
     /** attach（ready/切回）时补发：任务快照 + 各任务面板基线。
      *  空清单不发——webview 的任务态是目录切换即清的，attach 面对的是
      *  空态，发空的只会打扰 ready 握手（state 之后的第二条消息） */
     rehydrate: (): void => {
-      if (runs.size === 0) return
+      // 空也推：任务全关后切走面板，close 的 postTasks 被 detach 丢弃
+      // （post 的 ready 守卫：静默丢弃不是缓存），切回来若无这行，
+      // webview 保留旧快照——已关的任务条还能点（2026-11-24 真机）
       postTasks()
       for (const r of runs.values()) {
         postHydrate(r)

@@ -35,7 +35,27 @@ const idle = (
   running: false,
   startedAt: null,
   lastTurn,
+  lastLine: '',
   userTouched,
+})
+
+describe('lastLine（M2 --all 的最近一句，随 status 推送刷新）', () => {
+  it('build 把 RobotTaskView.lastLine 带进 tasks；空串不带字段', () => {
+    const feed = createRobotFeed()
+    const s = feed.build(
+      [
+        {
+          folder: SC,
+          tasks: [{ ...idle('有话说'), lastLine: '已经找到线索了' }],
+          approvals: [],
+        },
+        { folder: LB, tasks: [{ ...idle(), lastLine: '' }], approvals: [] },
+      ],
+      away,
+    )
+    expect(s.tasks[0]).toMatchObject({ folder: SC, task: '有话说', lastLine: '已经找到线索了' })
+    expect(s.tasks[1]?.lastLine).toBeUndefined() // 空的不带字段（老窗口兼容）
+  })
 })
 
 /** 用户在别的应用里（浏览器在前台）：VS Code 没焦点，什么都看不到 */
@@ -174,6 +194,7 @@ describe('总览的任务状态', () => {
               running: true,
               startedAt: Date.parse('2026-10-31T10:00:00Z'),
               lastTurn: null,
+              lastLine: '',
             },
             idle('DAG 运行记录'),
             idle('A', { at: Date.parse('2026-10-31T09:00:00Z'), end: 'error', text: 'x' }),

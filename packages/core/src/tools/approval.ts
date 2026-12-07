@@ -1051,8 +1051,18 @@ function pathVerdict(
   cfg: ApprovalConfig,
   write: boolean,
   real: RealCtx,
+  depth = 0,
 ): ApprovalVerdict {
   if (PATH_ALLOWLIST.has(t)) return { kind: 'allow' }
+
+  // 递归深度上限（2026-11-28 Windows 真机栈溢出）：下面三处「变换后再判」
+  // 在 Windows 上可能不收敛——`C:\…` 不以 `/` 开头被当相对路径，
+  // resolve(cwd, t) 又原样返回，每圈都进同一个分支。按「算不出不弹卡」
+  // 的老口径收尾：放行 + onUnparsed 记日志，与变量算不出同款
+  if (depth > 8) {
+    cfg.onUnparsed?.(t, `路径判定递归过深（变换不收敛）：${t}`)
+    return { kind: 'allow' }
+  }
 
   // 代码文本不是路径（python -c / sh -c 的脚本被切出的参数）——只豁免
   // 读，写目标（`> "/etc/a b;c"`）照判
@@ -1072,7 +1082,7 @@ function pathVerdict(
   // onUnparsed 日志（2026-11-04 拍板：算不出不弹卡）
   if (t.split('/').includes('..')) {
     const abs = dotdotPathOf(t, real)
-    if (abs !== null) return pathVerdict(abs, root, cfg, write, real)
+    if (abs !== null) return pathVerdict(abs, root, cfg, write, real, depth + 1)
     cfg.onUnparsed?.(t, `路径算不出（.. 回退算不出）：${t}`)
     return { kind: 'allow' }
   }
@@ -1090,7 +1100,7 @@ function pathVerdict(
   // link-to-tmp → /tmp 时 `echo > link-to-tmp/x` 字面判是项目内、实写
   // /tmp。逐级 realpath 取真实形态继续判
   const rt = resolveSymlinked(t, rootReal)
-  if (rt !== t) return pathVerdict(rt, rootReal, cfg, write, real)
+  if (rt !== t) return pathVerdict(rt, rootReal, cfg, write, real, depth + 1)
   root = rootReal
 
   // cd 后的相对路径按 cwd 解析（2026-11-04 修）：`cd .simple-code/memory
@@ -1098,15 +1108,18 @@ function pathVerdict(
   // 算不出时保持按 root：字面普通名的落点未知没有保守价值。只收像
   // 路径段的 token——含空白/括号/控制符的（python3 -c "print(1)" 无空白
   // 躲过 looksLikeCode）不是路径，cd 不能把它们带偏
+  // 绝对路径判定用 isAbsolute 不用 startsWith('/')——Windows 的绝对路径
+  // 是 `C:\…`，后者判不出，会把它当相对路径反复 resolve（栈溢出）
   if (
-    !t.startsWith('/') &&
+    !isAbsolute(t) &&
     !t.startsWith('~') &&
     t !== '' &&
     !/[()\s;|&<>]/.test(t) &&
     real.cwd !== null &&
     real.cwd !== root
   ) {
-    return pathVerdict(resolve(real.cwd, t), root, cfg, write, real)
+    const absCwd = resolve(real.cwd, t)
+    if (absCwd !== t) return pathVerdict(absCwd, root, cfg, write, real, depth + 1)
   }
 
   const et = expandTilde(t)

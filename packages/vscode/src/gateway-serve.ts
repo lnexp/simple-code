@@ -1,10 +1,14 @@
 import net from 'node:net'
+import type { CliXReply, CliXRequest } from '@simple-code/core/src/session/task-endpoint.ts'
 import {
   type Ack,
   type GatewayStatus,
   parseAck,
+  parseCliRequest,
   parseGatewayStatus,
   parseWindowHello,
+  parseXtaskResult,
+  type XtaskResult,
 } from './gateway-protocol.ts'
 
 /**
@@ -21,6 +25,11 @@ export type HubCallbacks = {
   onAck: (ack: Ack) => void
   /** 连接断开。送达等待中的条目由本层重试/超时，hub 只需要知道人少了 */
   onGone: (pid: number) => void
+  /** CLI 直连请求（task-bin --folder / task-send --all，M2 §3.2）：首行
+   *  不是 hello 的连接，一问一答后关 */
+  onCli?: (req: CliXRequest) => Promise<CliXReply>
+  /** 窗口上行 xtask-result（M2 §3.3）：reply 沿同连接回 xtask-ack */
+  onXResult?: (msg: XtaskResult, reply: (obj: object) => void) => void
 }
 
 export type GatewayServer = {
@@ -131,6 +140,7 @@ export function createGatewayServer(deps: {
         server = net.createServer((sock) => {
           sock.setEncoding('utf8')
           let pid: number | null = null
+          let cli = false
           let buf = ''
           sock.on('data', (d: string) => {
             buf += d
@@ -139,6 +149,34 @@ export function createGatewayServer(deps: {
               buf = buf.slice(i + 1)
               if (line.trim() === '') continue
               const hello = parseWindowHello(line)
+              // CLI 请求（M2 §3.2）：首行不是 hello = 不是窗口——回一行后关。
+              // cli 标记挡住后续行（一问一答，第二行不该再进这里）
+              if (hello === null && pid === null && !cli) {
+                cli = true
+                const req = parseCliRequest(line)
+                if (req === null) {
+                  write(sock, { ok: false, error: '不认识的请求' })
+                  sock.end()
+                  continue
+                }
+                void Promise.resolve(hub?.onCli?.(req) ?? { ok: false, error: '网关没配 CLI 处理' })
+                  .then((r) => {
+                    write(sock, r)
+                    sock.end()
+                  })
+                  .catch(() => {
+                    write(sock, { ok: false, error: '网关内部错误' })
+                    sock.end()
+                  })
+                continue
+              }
+              if (hello === null && pid !== null) {
+                const result = parseXtaskResult(line)
+                if (result !== null) {
+                  hub?.onXResult?.(result, (obj) => write(sock, obj))
+                  continue
+                }
+              }
               if (hello !== null) {
                 // 同 pid 重连：旧的还没断就先删（socket 还开着由 close 兜底）
                 conns.get(hello.pid)?.sock.destroy()

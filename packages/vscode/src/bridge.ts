@@ -1,4 +1,5 @@
 import { execFile as execFileCb } from 'node:child_process'
+import { homedir } from 'node:os'
 import { promisify } from 'node:util'
 import {
   type AgentEvent,
@@ -28,6 +29,7 @@ import {
   watchIdle,
   writeWorkspaceSummaryInContext,
 } from '@simple-code/core'
+import type { XtaskResultUp } from '@simple-code/core/src/session/task-endpoint.ts'
 import {
   type ChatItem,
   type ChatView,
@@ -106,6 +108,10 @@ export type BridgeDeps = {
   /** 任务级历史摘要开关的持久化（透传 TaskCenter）。不传 = 全部跟主任务 */
   summaryStore?: TaskSummaryStore
   folder: string
+  /** 跨项目回执上行（M2，panel 注入网关连接）：发 {folder, origin, task,
+   *  status, reply} 给网关、回是否送达（ack）。false = 网关不在，
+   *  tasks 侧保持 pending 等重试 */
+  xtaskPost?: (x: XtaskResultUp) => Promise<boolean>
   /**
    * 后台可见状态变了，路由层该重推 folders 了。两类触发点：一轮结束
    * （running 翻回 false）、审批卡增删（角标数变化）——bridge 内部的
@@ -222,13 +228,16 @@ export type Bridge = {
   /** agent 派任务（$SIMPLE_CODE_TASK → task-bridge.ts，task-trunk 规则 11）。
    *  owner = 派它的会话，登记为回调对象；model = --model 原文（规则 14，只认
    *  taskModels 里的，省略 = 配置默认） */
-  dispatchFromAgent: (
-    brief: string,
-    owner: string,
-    model?: string,
-    lean?: boolean,
-    goal?: true,
-  ) => Promise<TaskDispatchResponse>
+  dispatchFromAgent: (req: {
+    brief: string
+    owner: string
+    model?: string
+    lean?: boolean
+    goal?: true
+    origin?: string
+  }) => Promise<TaskDispatchResponse>
+  /** 网关（重）连上：补发跨项目任务未送达的回执（M2） */
+  resendXResults: () => void
   /** bin --models：本目录配置里的 taskModels 与配置默认模型（规则 14） */
   taskModels: () => Promise<TaskModelsResponse>
   /** task_send（loop-interrupt.md 实现项 2）：发消息（跑着=插话，停着=点火唤醒）。
@@ -614,6 +623,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
     },
     ...(deps.choiceStore !== undefined ? { choiceStore: deps.choiceStore } : {}),
     ...(deps.attendanceStore !== undefined ? { attendanceStore: deps.attendanceStore } : {}),
+    ...(deps.xtaskPost !== undefined ? { xtaskPost: deps.xtaskPost } : {}),
     ...(deps.setTimer !== undefined ? { setTimer: deps.setTimer } : {}),
     // 排队发送（下面的 turnQueue）：任务的轮末与关闭。回调到时早已建好
     turnEnded: (owner, end) => turnQueue.turnEnded(owner, end),
@@ -656,7 +666,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
   /** 关闭任务：不碰对话的 session——段合回后对话下一轮切段、在压缩点
    *  拉它的摘要。失败提示走 fatal，任务保留可重试 */
   const doCloseTask = async (name: string): Promise<void> => {
-    const r = await tasks.close(name)
+    const r = await tasks.close(name, 'ui')
     if (!r.ok) post({ type: 'fatal', message: r.error ?? '关闭失败' })
   }
   let closing: Promise<void> | null = null
@@ -1164,6 +1174,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
           running,
           startedAt: currentTurnStartedAt,
           lastTurn,
+          lastLine: '',
           userTouched: true,
         },
         ...tasks.robotViews(),
@@ -1208,7 +1219,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
     },
     pendingApprovals: () => pendingApprovals.size,
     rehydrateTasks: () => tasks.rehydrate(),
-    dispatchFromAgent: async (brief, owner, model, lean, goal) => {
+    dispatchFromAgent: async ({ brief, owner, model, lean, goal, origin }) => {
       // 列表取本目录主任务 session 的配置（热重载跟着走）；配置坏了 getSession
       // 抛，桥回 500 带原因
       const hit =
@@ -1221,9 +1232,17 @@ export function createBridge(deps: BridgeDeps): Bridge {
         model: hit.model,
         ...(hit.effort ? { effort: hit.effort } : {}),
       }
-      const r = await tasks.dispatchUnique(brief, owner, choice, lean, goal)
+      const r = await tasks.dispatchUnique(brief, {
+        // origin（跨项目派发，M2）：回执走网关，不登记本地回调对象；
+        // 本地派发照旧 owner 即 parent
+        ...(origin === undefined ? { parent: owner } : { origin: { folder: origin, owner: '' } }),
+        ...(choice ? { choice } : {}),
+        ...(lean ? { lean: true } : {}),
+        ...(goal ? { goal: true } : {}),
+      })
       return 'name' in r ? { ok: true, name: r.name } : { ok: false, error: r.error }
     },
+    resendXResults: () => tasks.retryXCallbacks(),
     taskModels: async () => {
       // 默认取建会话时的配置值，不取 config.config.model——主任务切过模型后
       // 那是切换后的，而不写 --model 的任务从配置默认起跑（10-30 真机：报成
@@ -1427,7 +1446,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
           // 关旧 + 起新，ext 侧串行保证顺序。非原子：关成功、开失败 → 报错，
           // 旧任务已随关闭归档不丢（reflect-trigger.md §5，接受不做事务）
           void (async () => {
-            const r = await tasks.close('反思')
+            const r = await tasks.close('反思', 'reopen')
             if (!r.ok) {
               post({ type: 'reflect_result', ok: false, reason: r.error ?? '关闭失败' })
               return
@@ -1611,12 +1630,15 @@ export function createBridge(deps: BridgeDeps): Bridge {
           return
         }
         case 'openFile': {
-          // 只认绝对/相对，~ 不展开（pathlink 侧本来就不识别 ~）。
-          // deps.openFile（panel）对不存在的 abs 有兜底解析——模型给的
-          // 常是包片段路径。打不开时 panel 侧给 information 轻提示
-          // （2026-11-05 拍板，路径不存在/打不开分开口径）——这里的
-          // catch 只兜未预期异常，不再吞用户的点击
-          const abs = msg.path.startsWith('/') ? msg.path : `${deps.folder}/${msg.path}`
+          // 三种口径：~/ 展开 home（pathlink 2026-12-02 起认 ~/ 起点），
+          // / 原样，相对拼工作区根。deps.openFile（panel）对不存在的 abs
+          // 有兜底解析——模型给的常是包片段路径。打不开时 panel 侧给
+          // information 轻提示（2026-11-05 拍板，路径不存在/打不开分开
+          // 口径）——这里的 catch 只兜未预期异常，不再吞用户的点击
+          let abs: string
+          if (msg.path.startsWith('~/')) abs = homedir() + msg.path.slice(1)
+          else if (msg.path.startsWith('/')) abs = msg.path
+          else abs = `${deps.folder}/${msg.path}`
           void Promise.resolve(deps.openFile(abs, msg.line)).catch(() => {})
           return
         }

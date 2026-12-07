@@ -30,8 +30,8 @@ import {
   scopeOf,
   type TaskManifest,
   taskResultText,
-  writeTaskManifest,
   wrapGoalBrief,
+  writeTaskManifest,
 } from '../src/session/task.ts'
 
 const dirs: string[] = []
@@ -108,6 +108,20 @@ function fillSegment(store: Store): void {
 const texts = (rows: { text: string }[]): string[] => rows.map((r) => r.text)
 
 describe('号段（规则 1–3）', () => {
+  it('createTask 带 origin（M2 跨项目派发）：manifest 记 origin 且 callback=pending；不带不写', async () => {
+    const dir = await workspace()
+    const m = createTask(dir, '跨查', {
+      via: 'agent',
+      origin: { folder: '/w/assistant', owner: '' },
+    })
+    expect(m.origin).toEqual({ folder: '/w/assistant', owner: '' })
+    expect(m.callback).toBe('pending')
+    expect(m.parent).toBeUndefined()
+    const plain = createTask(dir, '普通')
+    expect(plain.origin).toBeUndefined()
+    expect(plain.callback).toBeUndefined()
+  })
+
   it('主任务与任务交错写，各自的 step 号在自己段里成块连续', async () => {
     const dir = await workspace()
     const main = openStore(dir)
@@ -629,6 +643,23 @@ describe('开任务（规则 7）', () => {
         .map((x) => x.owner)
         .sort(),
     ).toEqual([a.owner, b.owner, c.owner].sort())
+  })
+
+  it('listTaskManifests 按创建时间返回：reload 恢复后任务条保持创建序（2026-12-01）', async () => {
+    const dir = await workspace()
+    // 手写 manifest（createTask 连开两个会同毫秒，比不出先后）：文件名字典序
+    // 故意与创建序相反——z 先开、a 后开，不排序时会按目录序返回 [a, z]
+    const d = join(dir, '.simple-code', 'tasks')
+    mkdirSync(d, { recursive: true })
+    writeFileSync(
+      join(d, 't-z.json'),
+      JSON.stringify({ owner: 't-z', name: 'z-先开', createdAt: '2026-12-01T03:00:00.000Z' }),
+    )
+    writeFileSync(
+      join(d, 't-a.json'),
+      JSON.stringify({ owner: 't-a', name: 'a-后开', createdAt: '2026-12-01T04:00:00.000Z' }),
+    )
+    expect(listTaskManifests(dir).map((x) => x.name)).toEqual(['z-先开', 'a-后开'])
   })
 
   it('owner 撞号就重抽：在开的（manifest）与关了但说过话的（turns）都不复用', async () => {

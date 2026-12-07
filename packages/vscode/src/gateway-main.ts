@@ -13,11 +13,16 @@ import net from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { syncLogRunTo } from '@simple-code/core'
+import { readAssistantFolder } from '@simple-code/core/src/session/assistant.ts'
+import { readAssistantConfig } from './gateway-assistant.ts'
+import { createAssistantPipeline } from './gateway-assistant-pipeline.ts'
 import { type GatewayConfig, readGatewayConfig } from './gateway-control.ts'
-import { createIdleWatch, gatewayStateFile } from './gateway-core.ts'
+import { createIdleWatch, type FeishuMsg, gatewayStateFile } from './gateway-core.ts'
 import { createFeishuAdapter } from './gateway-feishu.ts'
 import { createGatewayHub } from './gateway-hub.ts'
+import { runOnce } from './gateway-lark-proc.ts'
 import { createGatewayServer } from './gateway-serve.ts'
+import { createXtask } from './gateway-xtask.ts'
 
 const home = process.env.SC_GATEWAY_HOME ?? join(homedir(), '.simple-code')
 // 全同步写：网关的退出路径紧跟 process.exit，异步链没冲完最后几条就丢
@@ -67,6 +72,36 @@ async function main(): Promise<void> {
   }
 
   const server = createGatewayServer({ sockPath, log })
+  // 待投文件的目录（onXResult appendFileSync 不建目录，这里一次性建）
+  mkdirSync(join(home, 'gateway'), { recursive: true })
+  // 跨项目派发枢纽（personal-assistant-m2.md §3.2）：来源校验用
+  // readAssistantFolder——与角色段注入同口径（core session/assistant.ts），
+  // 不用 readAssistantConfig（那个还校验 hours 等 M1 字段，坏一处会
+  // 「角色段在但派发被拒」，见 note assistant-m1-review-leftovers #2）
+  const xtask = createXtask({
+    server,
+    // globalDir 口径同 core session（dirname(settings.json) = home 本身）
+    assistantFolder: readAssistantFolder(home),
+    pendingFile: join(home, 'gateway/xtask-pending.jsonl'),
+    log,
+  })
+  // 个人助手（docs/proposals/personal-assistant.md §6.1）：配置在用户级
+  // ~/.simple-code/assistant/config.json，没配/没开 = 完全不跑（零开销）
+  const assistantConfig = readAssistantConfig(join(home, 'assistant/config.json'))
+  const assistant =
+    assistantConfig === null
+      ? null
+      : createAssistantPipeline({
+          config: assistantConfig,
+          stateFile: join(home, 'gateway/assistant-state.json'),
+          openId: config.openId,
+          server,
+          log,
+          run: (args) => runOnce(process.execPath, [config.larkCli, ...args], log),
+        })
+  // 可选文件缺失是正常情况（AGENTS.md）：没配不打日志；配了但坏才响
+  if (assistantConfig === null && existsSync(join(home, 'assistant/config.json')))
+    log({ ev: 'assistant_config_invalid' })
   const feishu = createFeishuAdapter({
     larkCli: config.larkCli,
     chatId: config.chatId,
@@ -74,20 +109,36 @@ async function main(): Promise<void> {
     stateFile,
     onMessage: (m) => hub.onMessage(m),
     onCardAction: (c) => hub.onCardAction(c),
+    // 白名单群 @ 助手 → 助手管道（其余非本人单聊消息照旧丢弃）
+    ...(assistant !== null ? { onOther: (m: FeishuMsg) => void assistant.onRealtime(m) } : {}),
     log,
   })
-  const hub = createGatewayHub({ server, feishu, stateFile, log })
+  // 助手 folder 与 xtask 同口径（readAssistantFolder，见上）：没配 = null
+  // = hub 不过滤，向后兼容
+  const hub = createGatewayHub({
+    server,
+    feishu,
+    stateFile,
+    assistantFolder: readAssistantFolder(home),
+    log,
+  })
   server.onHub({
     onHello: () => {},
-    onStatus: (pid, status) => hub.onStatus(pid, status),
+    onStatus: (pid, status) => {
+      hub.onStatus(pid, status)
+      xtask.onWindow()
+    },
     onAck: () => {},
     onGone: (pid) => hub.onGone(pid),
+    onCli: (req) => xtask.onCli(req),
+    onXResult: (msg, reply) => xtask.onXResult(msg, reply),
   })
 
   let stopping = false
   const shutdown = (): void => {
     if (stopping) return
     stopping = true
+    assistant?.stop()
     feishu.stop()
     server.close()
     try {

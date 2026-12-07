@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { HistoryRow, Session, SetTimer } from '@simple-code/core'
-import { listTaskManifests, manifestPath, MEMORY_RELATIVE, openStore } from '@simple-code/core'
+import { listTaskManifests, MEMORY_RELATIVE, manifestPath, openStore } from '@simple-code/core'
 import { describe, expect, it, vi } from 'vitest'
 import type { BridgeDeps } from '../src/bridge.ts'
 import { createBridge } from '../src/bridge.ts'
@@ -97,6 +97,9 @@ function fakeTaskSession(
         return false
       },
       summaryDebt: () => false,
+      seal: () => {
+        calls.push('seal')
+      },
       close: async () => {
         calls.push('close')
       },
@@ -670,7 +673,7 @@ describe('分身任务接线', () => {
       expect(typeof fork?.ms).toBe('number')
       // 开任务不开段：段等第一轮开始（store beginTurn）才开（规则 13，core task.test 有真库用例）
       expect(calls.some((c) => c.ev === 'segment_open' && c.owner === fork?.owner)).toBe(false)
-      await h.bridge.dispatchFromAgent('agent 派的', '')
+      await h.bridge.dispatchFromAgent({ brief: 'agent 派的', owner: '' })
       expect(calls.filter((c) => c.ev === 'task_fork').at(-1)).toMatchObject({
         via: 'agent',
         parent: '',
@@ -716,6 +719,9 @@ describe('分身任务接线', () => {
     // 收尾调了摘要器（债清是关闭的一部分）+ session 关了
     expect(h.taskFake.calls).toContain('summarizeIdle')
     expect(h.taskFake.calls).toContain('close')
+    // 排空前先 seal：末轮 aborted 也得摘（note task-close-aborted-tail-unsummarized）
+    expect(h.taskFake.calls.indexOf('seal')).toBeGreaterThan(-1)
+    expect(h.taskFake.calls.indexOf('seal')).toBeLessThan(h.taskFake.calls.indexOf('summarizeIdle'))
     // manifest 删了（任务不复存在）
     expect(
       readdirSync(join(h.depsFolder, '.simple-code', 'tasks')).filter((f) => f.endsWith('.json')),
@@ -1206,16 +1212,18 @@ describe('分身任务接线', () => {
     expect(st?.attendance).toBe('attended')
   })
 
-  it('子任务默认拒绝审批（2026-11-05 拍板：审批卡不打扰用户）', async () => {
+  it('用户派的任务默认询问审批（2026-12-01 改拍板：按谁开的分，改 11-05 的一刀切）', async () => {
     const h = taskHarness({ taskEvents: [{ type: 'text_delta', text: '分身' }] })
     h.bridge.handle({ type: 'ready' })
     await settle()
     h.bridge.handle({ type: 'task_dispatch', brief: '默认拒任务' })
     await settle()
+    // 2026-11-24 起 ready 先推一条空 tasks（残条防御），要找含该任务的那条
     const snap = h.posted.find(
-      (m): m is Extract<ToWebview, { type: 'tasks' }> => m.type === 'tasks',
+      (m): m is Extract<ToWebview, { type: 'tasks' }> =>
+        m.type === 'tasks' && m.tasks.some((t) => t.name === '默认拒任务'),
     )
-    expect(snap?.tasks.find((t) => t.name === '默认拒任务')?.attendance).toBe('unattended')
+    expect(snap?.tasks.find((t) => t.name === '默认拒任务')?.attendance).toBe('attended')
   })
 
   it('值守态持久化与恢复：unattended 落 owner 键，重开任务读回；主干键独立', async () => {
@@ -1413,7 +1421,7 @@ describe('完成回调（task-trunk 规则 12）', () => {
     h.bridge.handle({ type: 'send', text: '先说一句' }) // 建主任务 session
     await settleN()
     const takesBefore = h.mainTakes()
-    await h.bridge.dispatchFromAgent('调研某库', '')
+    await h.bridge.dispatchFromAgent({ brief: '调研某库', owner: '' })
     await settleN()
     expect(mailbox(h.depsFolder)).toEqual([
       { owner: '', text: '〔任务结果〕调研某库 · 完成\n查完了：结论在此' },
@@ -1435,7 +1443,7 @@ describe('完成回调（task-trunk 规则 12）', () => {
     await settle()
     h.bridge.handle({ type: 'send', text: '先说一句' })
     await settleN()
-    await h.bridge.dispatchFromAgent('续派回声任务', '')
+    await h.bridge.dispatchFromAgent({ brief: '续派回声任务', owner: '' })
     await settleN()
     expect(mailbox(h.depsFolder)).toEqual([
       { owner: '', text: '〔任务结果〕续派回声任务 · 完成\n第一轮答' },
@@ -1463,7 +1471,7 @@ describe('完成回调（task-trunk 规则 12）', () => {
     await settle()
     h.bridge.handle({ type: 'send', text: '先说一句' }) // 建主任务 session，跑完停着
     await settleN()
-    await h.bridge.dispatchFromAgent('调研某库', '')
+    await h.bridge.dispatchFromAgent({ brief: '调研某库', owner: '' })
     await settleN()
     expect(mailbox(h.depsFolder)).toHaveLength(1)
     // 点火链比旧 pokeMain 长（bridge.send → getSession → onSessionReady →
@@ -1482,7 +1490,7 @@ describe('完成回调（task-trunk 规则 12）', () => {
     // 不发 ready：attach 会顺手建主任务 session，那就测不到 pending===null 这条路
     const h = taskHarness({ realStore: true, taskEvents: [{ type: 'text_delta', text: '结论' }] })
     expect(h.mainTakes()).toBe(0)
-    await h.bridge.dispatchFromAgent('没说话就开', '')
+    await h.bridge.dispatchFromAgent({ brief: '没说话就开', owner: '' })
     await settleN()
     expect(mailbox(h.depsFolder)).toHaveLength(1)
     expect(h.mainTakes()).toBeGreaterThan(0) // 修前：pending===null 直接 return，信箱干等
@@ -1495,7 +1503,7 @@ describe('完成回调（task-trunk 规则 12）', () => {
     })
     h.bridge.handle({ type: 'ready' })
     await settle()
-    await h.bridge.dispatchFromAgent('会出错的', '')
+    await h.bridge.dispatchFromAgent({ brief: '会出错的', owner: '' })
     await settleN()
     expect(mailbox(h.depsFolder)[0]?.text).toMatch(/^〔任务结果〕会出错的 · 出错：上游 500\n/)
   })
@@ -1504,10 +1512,10 @@ describe('完成回调（task-trunk 规则 12）', () => {
     const h = taskHarness({ realStore: true })
     h.bridge.handle({ type: 'ready' })
     await settle()
-    await h.bridge.dispatchFromAgent('父', '')
+    await h.bridge.dispatchFromAgent({ brief: '父', owner: '' })
     await settleN()
     const parentOwner = String(manifestOf(h.depsFolder).owner)
-    await h.bridge.dispatchFromAgent('子', parentOwner)
+    await h.bridge.dispatchFromAgent({ brief: '子', owner: parentOwner })
     await settleN()
     const rows = mailbox(h.depsFolder)
     expect(rows.map((r) => r.owner)).toEqual(['', parentOwner]) // 父回主任务、子回父
@@ -1523,7 +1531,7 @@ describe('完成回调（task-trunk 规则 12）', () => {
     })
     h.bridge.handle({ type: 'ready' })
     await settle()
-    await h.bridge.dispatchFromAgent('长活', '')
+    await h.bridge.dispatchFromAgent({ brief: '长活', owner: '' })
     await settleN()
     expect(mailbox(h.depsFolder)).toEqual([]) // 还在跑：不投
     h.bridge.handle({ type: 'task_stop', name: '长活' })
@@ -1550,8 +1558,8 @@ describe('完成回调（task-trunk 规则 12）', () => {
     const h = taskHarness({ realStore: true, taskEvents: [{ type: 'text_delta', text: '子结论' }] })
     h.bridge.handle({ type: 'ready' })
     await settle()
-    const a = await h.bridge.dispatchFromAgent('查 A 库\n细节', '')
-    const b = await h.bridge.dispatchFromAgent('查 A 库\n另一个角度', '')
+    const a = await h.bridge.dispatchFromAgent({ brief: '查 A 库\n细节', owner: '' })
+    const b = await h.bridge.dispatchFromAgent({ brief: '查 A 库\n另一个角度', owner: '' })
     expect(a).toEqual({ ok: true, name: '查 A 库' })
     expect(b).toEqual({ ok: true, name: '查 A 库 2' })
     await settleN()
@@ -1585,7 +1593,7 @@ describe('完成回调（task-trunk 规则 12）', () => {
     await settleN()
     expect(h.posted.some((m) => m.type === 'reflect_result' && m.ok)).toBe(true)
     expect(mailbox(h.depsFolder)).toEqual([])
-    await h.bridge.dispatchFromAgent('agent 派的', '')
+    await h.bridge.dispatchFromAgent({ brief: 'agent 派的', owner: '' })
     await settleN()
     expect(mailbox(h.depsFolder)).toEqual([
       { owner: '', text: '〔任务结果〕agent 派的 · 完成\n结论' },
@@ -1598,10 +1606,12 @@ describe('完成回调（task-trunk 规则 12）', () => {
     })
     h.bridge.handle({ type: 'ready' })
     await settle()
-    expect(await h.bridge.dispatchFromAgent('指定模型', '', 'm2')).toEqual({
-      ok: true,
-      name: '指定模型',
-    })
+    expect(await h.bridge.dispatchFromAgent({ brief: '指定模型', owner: '', model: 'm2' })).toEqual(
+      {
+        ok: true,
+        name: '指定模型',
+      },
+    )
     await settleN()
     const calls = h.taskFake.calls
     const setAt = calls.indexOf('setModel:{"provider":"p","model":"m2","effort":"low"}')
@@ -1609,9 +1619,12 @@ describe('完成回调（task-trunk 规则 12）', () => {
     expect(calls).toContain('setEffort:low')
     expect(setAt).toBeLessThan(calls.findIndex((c) => c.startsWith('send:'))) // 第一轮之前就套上
     expect([...choiceStoreOf(h).keys()]).toHaveLength(1)
-    const miss = await h.bridge.dispatchFromAgent('列表外', '', 'gpt-9')
+    const miss = await h.bridge.dispatchFromAgent({ brief: '列表外', owner: '', model: 'gpt-9' })
     expect(miss).toMatchObject({ ok: false, error: expect.stringContaining('不在 taskModels 里') })
-    expect(await h.bridge.dispatchFromAgent('不指定', '')).toEqual({ ok: true, name: '不指定' })
+    expect(await h.bridge.dispatchFromAgent({ brief: '不指定', owner: '' })).toEqual({
+      ok: true,
+      name: '不指定',
+    })
     await settleN()
     expect(calls.filter((c) => c.startsWith('setModel:'))).toHaveLength(1)
     const snap = h.posted
@@ -1852,7 +1865,7 @@ describe('桌面机器人：任务的结局（desktop-robot.md §5.3）', () => 
     const h = taskHarness({ taskEvents: [{ type: 'text_delta', text: '分身说' }] })
     h.bridge.handle({ type: 'ready' })
     await settle()
-    const r = await h.bridge.dispatchFromAgent('lean 验证任务书', '', undefined, true)
+    const r = await h.bridge.dispatchFromAgent({ brief: 'lean 验证任务书', owner: '', lean: true })
     expect('name' in r && r.ok).toBe(true)
     await settle()
     await settle()
@@ -1867,7 +1880,7 @@ describe('桌面机器人：任务的结局（desktop-robot.md §5.3）', () => 
     const h2 = taskHarness({ taskEvents: [{ type: 'text_delta', text: '分身说' }] })
     h2.bridge.handle({ type: 'ready' })
     await settle()
-    await h2.bridge.dispatchFromAgent('普通任务书', '')
+    await h2.bridge.dispatchFromAgent({ brief: '普通任务书', owner: '' })
     await settle()
     await settle()
     expect(h2.summaryStore.stored.size).toBe(0)
@@ -2006,9 +2019,7 @@ describe('任务拉段开关（2026-11-21 用户定：任务默认独立）', ()
     await settle()
     // 默认：快照 false，manifest 不带字段（老 manifest 语义）
     const snap = (h: ReturnType<typeof taskHarness>) =>
-      h.posted
-        .filter((m): m is Extract<ToWebview, { type: 'tasks' }> => m.type === 'tasks')
-        .at(-1)
+      h.posted.filter((m): m is Extract<ToWebview, { type: 'tasks' }> => m.type === 'tasks').at(-1)
     expect(snap(h)?.tasks[0]?.pullSegments).toBe(false)
     expect(listTaskManifests(h.depsFolder)[0]?.pullSegments).toBeUndefined()
     // 开：manifest 写 true（store 现读，跑着的任务下一轮生效），快照 true

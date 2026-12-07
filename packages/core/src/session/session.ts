@@ -16,8 +16,7 @@ import { sendRequest } from '../llm/client.ts'
 import type { LLMEvent } from '../llm/events.ts'
 import type { ProviderContext } from '../llm/protocol.ts'
 import { thumbnailDataUrl } from '../llm/resizer.ts'
-import type { Effort, ImageInput, Message, Part, Request } from '../llm/types.ts'
-import { type ArchiveSummary, runEventArchive } from '../loop/archiver.ts'
+import type { Effort, ImageInput, Message, Part, Request, Usage } from '../llm/types.ts'
 import { hotSummaryIds, indexTokens, type Summary } from '../loop/assemble.ts'
 import { fitIndexLine, oversizedNodes } from '../loop/index-cap.ts'
 import { createPrefixGuard, type PrefixFingerprint } from '../loop/prefix-guard.ts'
@@ -49,12 +48,13 @@ import { logRecallUnparsed, logRun } from '../runlog.ts'
 import { probeSync } from '../sync-probe.ts'
 import { createBashTool } from '../tools/bash.ts'
 import { type BgProcessInfo, BgRegistry } from '../tools/bg.ts'
-import { readEventsIndex } from '../tools/events.ts'
 import type { Tool, ToolContext } from '../tools/types.ts'
 import { createViewImageTool } from '../tools/viewimage.ts'
 import { wikiIndexSection } from '../tools/wiki.ts'
 import { SC_VERSION } from '../version.ts'
+import { assistantRoleFor } from './assistant.ts'
 import { loadCueCandidates, matchSummaries } from './cue.ts'
+import { recentVisibleWindow } from './history-originals.ts'
 import { acquireLock } from './lock.ts'
 import { modelFetch } from './model-fetch.ts'
 import { buildNoteBudget, type NoteBudgetConfig } from './note-budget.ts'
@@ -262,6 +262,9 @@ export type Session = {
    *  同一判据）：原 task.ts 的 taskSummaryDebt 是同构的第二份 SQL，段选择
    *  判据演进它会悄悄漂移；合一后债 = nextSegmentToSummarize 挑不出段 */
   summaryDebt(): boolean
+  /** 不会再续接了（任务关闭排空前调）：以 aborted/error 结束的末轮也摘，
+   *  不再留给续接（store.seal，note task-close-aborted-tail-unsummarized） */
+  seal(): void
   /**
    * 手动压缩（上下文分析面板的按钮，2026-10-17 翻案）：空闲时跑一次压缩点
    * （run.ts compactIdle）。**只在停止时能压**——loop 在跑就拒绝，不排队；
@@ -362,7 +365,7 @@ export async function getSession(
     const tail = lastRegionLine(store.root, owner)
     tokenRatio = (tail && usageRatio(regionsEstimate(tail), tail.real)) ?? 1
   }
-  // 四个磁盘源段（AGENTS.md 本体 / notes / events / lessons 索引）只读一次，
+  // 三个磁盘源段（AGENTS.md 本体 / notes / lessons 索引）只读一次，
   // 之后 buildDeps 复用，reloadSystem 才重读。理由与「故意不热重载」都在
   // systemPrompt 上；建会话超限 → 截断 + 内嵌警告行（agent 可见，会转告
   // 用户）；reloadSystem 的「保旧版」语义见下方——那里的超限是新版本变大，
@@ -370,12 +373,13 @@ export async function getSession(
   //
   // **快照是唯一真相（2026-09-23 拍板，升级 2026-09-21 的选项 A）**：只要
   // 落过快照就沿用，冷重建也不重读。重读会把磁盘上的变化带进 system
-  // prompt，而它在请求最前——archiver 给事件改个名，索引行变了，冷重建
-  // 一重读就改写前缀，还轮不到压缩点（2026-09-23 20:40/20:55 两次
-  // 「system 变了」都是它；27 字符的事件索引行实测废掉 77k token 的前缀
-  // 缓存，note system-prompt-refresh-paths）。刷新只剩一条路：
+  // prompt，而它在请求最前——索引行一变，冷重建一重读就改写前缀，
+  // 还轮不到压缩点（2026-09-23 20:40/20:55 两次「system 变了」就是
+  // 事件索引行变动引发的，27 字符实测废掉 77k token 的前缀缓存，
+  // note system-prompt-refresh-paths；事件索引 2026-12-04 已停更）。
+  // 刷新只剩一条路：
   // reloadSystem（卸载触发点，缓存横竖要破的时刻，见 run.ts）。代价：
-  // AGENTS.md / notes / events / lessons 的磁盘改动要等到下一个压缩点才
+  // AGENTS.md / notes / lessons 的磁盘改动要等到下一个压缩点才
   // 被模型看到——AGENTS.md 热重载本来就是被否掉过的提案，这里不是在
   // 偷偷把它做回来
   const snap = store?.readPromptSnapshot() ?? null
@@ -390,13 +394,11 @@ export async function getSession(
   let agents: string | null
   let userAgents: string | null
   let notes: string | null
-  let events: string | null
   let lessons: string | null
   if (snap) {
     agents = snap.agents
     userAgents = snap.userAgents
     notes = snap.notes
-    events = snap.events
     lessons = snap.lessons
   } else {
     const [agentsText, userText] = await Promise.all([
@@ -412,9 +414,8 @@ export async function getSession(
         ? null
         : clampAgents(userText, '~/.simple-code/AGENTS.md', config.config.memory.agentsMaxTokens)
     notes = await readNotesIndex(folderPath, config.config.memory)
-    events = readEventsIndex(folderPath)
     lessons = null // 新快照的四类型均在 notes；旧 lessons 字段仅供热恢复旧快照。
-    store?.writePromptSnapshot({ agents, userAgents, notes, events, lessons })
+    store?.writePromptSnapshot({ agents, userAgents, notes, lessons })
   }
 
   // 重启后接着上次的历史往下走。这是第 2 步的全部目的
@@ -444,6 +445,12 @@ export async function getSession(
    * 用户级同款 */
   let agentsMutable: string | null = agents
   let userAgentsMutable: string | null = userAgents
+  /** 个人助手角色段：不进快照的确定性计算（assistant.ts 文件头），同款只在
+   * 建会话与 reloadSystem 算——用户改了 assistant 配置要等下一个压缩点生效 */
+  let assistantRoleMutable = assistantRoleFor(
+    folderPath,
+    dirname(options.globalPath ?? GLOBAL_CONFIG_PATH),
+  )
   /**
    * visionRelay 转述缓存（图 data → 成品文本）。session 级：ctx 每次 send
    * 新建，挂 ctx 上每条消息都要把历史图重述一遍。run.ts 的
@@ -554,6 +561,9 @@ export async function getSession(
     // 视觉模型又要出现。门控在 makeVisionRelay 里（caps.images=true 或
     // 没配 visionModel → undefined）
     const visionRelay = makeVisionRelay(config, folderPath)
+    // 预算基线记的是**这份 deps 发请求用的模型**：setModel 会重建 deps，跑到
+    // 一半的 loop 手里还是旧 deps——在这里定死，不在回调里现读 config
+    const baselineModel = modelId(config)
     const deps: LoopDeps = {
       stream: options.stream ?? httpStream(config, modelFetch(config, fetchScope), folderPath),
       tools: new Map(tools.map((t) => [t.name, t])),
@@ -590,6 +600,10 @@ export async function getSession(
               messages.splice(0, messages.length, ...current)
               store.save(messages)
             },
+            // 跨 turn 的预算基线：ctx 每轮重建，lastUsage 不落库就丢，
+            // 新轮首请求退化成全量估算误触发 budget（2026-11-20 实测）
+            saveUsageBaseline: (usage: Usage, anchor: string) =>
+              store.writeUsageBaseline(usage, anchor, baselineModel),
           }
         : {}),
       requestApproval: options.requestApproval,
@@ -622,8 +636,8 @@ export async function getSession(
           agentsMutable,
           userAgentsMutable,
           notes,
-          events,
           lessons,
+          assistantRoleMutable,
           options.env ?? process.env,
           {
             provider: config.config.provider,
@@ -670,6 +684,7 @@ export async function getSession(
               markStubs: (stubs: Message[]) => store.markStubs(stubs),
               activateSummary: (stepId) => store.activateSummary(stepId),
               summaries: () => store.summaries(),
+              inContextSummaries: () => store.inContextSummaries(),
               leafBodies: (rows) => store.leafBodies(rows),
               hotLeaves: config.config.memory.hotLeaves,
               demoteBatch: config.config.memory.demoteBatch,
@@ -736,17 +751,17 @@ export async function getSession(
         userAgentsMutable =
           freshUser === null ? null : clampAgents(freshUser, '~/.simple-code/AGENTS.md', maxTokens)
       notes = freshNotes
-      // events 索引同款：压缩点换新（proposals/events.md §6——新归档的事件
-      // 这时才进索引；此前原文还热着，本来不需要档案）
-      events = readEventsIndex(folderPath)
+      assistantRoleMutable = assistantRoleFor(
+        folderPath,
+        dirname(options.globalPath ?? GLOBAL_CONFIG_PATH),
+      )
       if (!noteError) lessons = null
-      // 快照回写：让「缓存还热的重建」沿用到的正是此刻生效的这四段。
+      // 快照回写：让「缓存还热的重建」沿用到的正是此刻生效的这几段。
       // agentsMutable 而非 freshAgents——超限保旧版时生效的是旧版
       store?.writePromptSnapshot({
         agents: agentsMutable,
         userAgents: userAgentsMutable,
         notes,
-        events,
         lessons,
       })
       deps.request.system = systemPrompt(
@@ -754,8 +769,8 @@ export async function getSession(
         agentsMutable,
         userAgentsMutable,
         notes,
-        events,
         lessons,
+        assistantRoleMutable,
         options.env ?? process.env,
         {
           provider: config.config.provider,
@@ -844,7 +859,7 @@ export async function getSession(
   const kickSummary = (): Promise<void> => {
     if (!store) return Promise.resolve()
     // 闸内返回**在途那一次**，不是立即 resolve 的空 promise：await 的调用方
-    // （summarizeIdle 的「摘一次」、任务关闭的排空循环、idle.ts 的 .then(arm)）
+    // （summarizeIdle 的「摘一次」、任务关闭的排空循环）
     // 要的是「等这一轮摘完」。原来直接放行，关闭循环撞上在途摘要时 500 次
     // 迭代在微任务里转完、带着欠账去 finalizeTask；测试里的 tick 同理空转
     // （2026-09-29 L0 路径多一次 await 就把 merge-e2e 的节奏打乱，才暴露）
@@ -859,12 +874,12 @@ export async function getSession(
     // → drain → kick 全在微任务里空转，事件循环饿死（2026-09-23 真机：扩展
     // 宿主 CPU 100%、所有面板无响应）。两件事一起删：进场挪到压缩点，
     // 这里只留有进展才续的链
-    const newestSummary = (): number => store.summaries().reduce((m, s) => Math.max(m, s.id), 0)
+    const newestSummary = (): number => store.newestSummaryId()
     const before = newestSummary()
-    // eventsRoot=项目根（2026-09-23 拍板）：分身 session 的 store 指向任务
-    // 目录（memoryRoot），但 events 是跨主干/分身共享的检索层，归档直写
-    // 主干目录——工具侧 $SIMPLE_CODE_EVENT 本就按 cwd（=项目根）解析，
-    // system prompt 索引也读 folderPath，三处对齐后 merge 无需回收 events
+    // folderPath=项目根（2026-09-23 拍板，原为事件归档根，归档 2026-12-04
+    // 停用后仍要传）：分身 session 的 store 指向任务目录（memoryRoot），
+    // 但主干维护按项目记——mergeWhileDue 的 runlog 归属与 maintainTrunk
+    // 的并发闸都该同项目只一份
     const task = summarizeOnce(store, config, options.fetchImpl, activeTurn, folderPath, {
       owner,
       ratio: tokenRatio,
@@ -1065,7 +1080,8 @@ export async function getSession(
 
   // 主任务面板（fold 与冷启动）走窗口版省冷读，任务视图走全量。两版共用
   // 一个实现。窗口按 stepId 集合截（不能按「是否被恢复」判：窗口内最新
-  // 消息本来就没有 unloaded 原文，不恢复也是全文）
+  // 消息本来就没有 unloaded 原文，不恢复也是全文）；碰到被在场摘要遮住的
+  // step 就停（recentVisibleWindow）
   const historyRowsImpl = (recentSteps: number | undefined) => {
     if (!store)
       return {
@@ -1078,13 +1094,14 @@ export async function getSession(
         })),
         floor: null,
       }
-    const live = store.withTurns(messages)
-    const allSteps = [...new Set(live.map((l) => l.stepId))]
-    const windowSet = recentSteps === undefined ? null : new Set(allSteps.slice(-recentSteps))
+    const all = store.withTurns(messages)
+    const live =
+      recentSteps === undefined
+        ? all
+        : recentVisibleWindow(all, store.inContextSummaries(), recentSteps)
     const restored = store.historyOriginals(live, recentSteps)
     historyRestoredIds = restored.restoredIds
-    const kept =
-      windowSet === null ? restored.rows : restored.rows.filter((l) => windowSet.has(l.stepId))
+    const kept = restored.rows
     const infos = store.turnsInfo(kept.map((l) => l.turnId))
     const rows = kept.map(({ message, turnId }) => {
       const info = infos.get(turnId)
@@ -1096,7 +1113,7 @@ export async function getSession(
         finishedAt: info?.finishedAt ?? null,
       }
     })
-    const first = windowSet === null ? undefined : kept[0]
+    const first = recentSteps === undefined ? undefined : kept[0]
     // 起点是 step id（historyPage 的游标语义），不是行 id：live 行每次落盘都换 id
     return { rows, floor: first === undefined ? null : first.stepId }
   }
@@ -1208,17 +1225,23 @@ export async function getSession(
       store !== null &&
       store.nextSegmentToSummarize(config.config.memory.segmentTokens, activeTurn) !== null,
 
+    seal: () => store?.seal(),
+
     compactNow: async () => {
       if (running) return { ok: false, message: '正在运行，停止后才能压缩' }
       if (compacting) return { ok: false, message: '已经在压缩了' }
       if (!store) return { ok: false, message: '这个会话不落盘，没有可压缩的内容' }
       compacting = true
+      const usageBaseline = store.readUsageBaseline(modelId(config))
       const ctx: LoopContext = {
         messages,
         tasks,
         deps,
         signal: new AbortController().signal,
         relayCache,
+        ...(usageBaseline
+          ? { lastUsage: usageBaseline.usage, usageAnchor: usageBaseline.anchor }
+          : {}),
       }
       let unloaded = 0
       let estimated: number | null = null
@@ -1396,6 +1419,9 @@ export async function getSession(
       const controller = new AbortController()
       running = controller
       interject = { current: new AbortController() }
+      // 上一轮的真实 usage 与它覆盖的末尾锚点（跨 turn 恢复）：没有它，
+      // 新轮首请求的 currentUsage 是全量估算，比真实值高 1.6 倍以上
+      const usageBaseline = store?.readUsageBaseline(modelId(config)) ?? null
       const ctx: LoopContext = {
         messages,
         tasks,
@@ -1403,6 +1429,9 @@ export async function getSession(
         signal: controller.signal,
         interject,
         relayCache,
+        ...(usageBaseline
+          ? { lastUsage: usageBaseline.usage, usageAnchor: usageBaseline.anchor }
+          : {}),
       }
       const persist = () => {
         // 历史是 loop 内部重新赋值的（normalize 返回新数组），要同步回来
@@ -1535,8 +1564,8 @@ async function summarizeOnce(
   fetchImpl: typeof fetch | undefined,
   /** 正在跑的 turn，只摘它中间攒满的段。idle 时是 null——那会儿没有「正在跑的」 */
   activeTurn: number | null,
-  /** 事件归档根：项目根，不是 store.root（分身的 store 在任务目录） */
-  eventsRoot: string,
+  /** 项目根，不是 store.root（分身的 store 在任务目录），理由见调用点 */
+  folder: string,
   /**
    * owner = 日志归属（null = 主任务）：runlog 主任务与任务共写一个文件；
    * ratio = 估算→真实系数，索引配额按它校（mergeWhileDue）
@@ -1552,29 +1581,19 @@ async function summarizeOnce(
     // 合并的成员必须在 context 里用了一阵才有「合并的资格」，账没还完就
     // 合并等于给刚出炉的 L0 立刻打包，缓存意义上的等待全白费
     if (segment !== null) {
-      const messages = store.segmentMessages(segment)
-      // 空段不该成为候选（nextSegmentToSummarize 的 JOIN 已经滤掉），真出现
-      // 了也不能往下走——抛出去会被本函数的 catch 吞掉，然后每次空闲 tick
-      // 重撞同一个候选，症状是「摘要不动了」且一行日志都没有
-      if (messages.length === 0) return
-      const estimated = messages.reduce((sum, m) => sum + estimateMessageTokens(m.parts), 0)
-      if (estimated < config.config.memory.summaryMinTokens) {
-        writeLocalL0(store, config, segment, messages)
-        return
-      }
-      await summarizeSegment(store, config, fetchImpl, segment, eventsRoot)
+      await summarizeL0(store, config, fetchImpl, segment)
       return
     }
 
     // 没有 L0 债：看该层攒够没有。级联在一次空闲 tick 里做完——L1 合并
     // 不依赖 context（纯库操作 + 一次模型调用），不级联的话 L2 要等
     // 「L1 攒够 10 条」之后的**下一次**空闲，而那可能是很久以后
-    await mergeWhileDue(store, config, fetchImpl, { folder: eventsRoot, ...scope })
+    await mergeWhileDue(store, config, fetchImpl, { folder, ...scope })
     // 主干的合并循环不 await：段合回后主干可能连合十几次，挂在本会话的
     // summarizing 上会拖住任务关闭的排空循环、手动压缩。迟到时撞上已关的库
     // 就丢掉（recordMerge 是事务，没有半截），下次空闲再续
     store.mergeSegments()
-    void maintainTrunk(store, config, fetchImpl, eventsRoot, scope.ratio).catch(() => {})
+    void maintainTrunk(store, config, fetchImpl, folder, scope.ratio).catch(() => {})
   } catch {
     // 吞掉。没生成完的行由 summarizeSegment 自己收掉（它的 finally），
     // 进程直接没了那种由下次启动的 dropUnfinishedSummaries 兜底
@@ -1584,11 +1603,73 @@ async function summarizeOnce(
 /** 正在维护主干的项目（同进程多个会话共用一份主干，一次只许一个合并循环） */
 const trunkBusy = new Set<string>()
 
+/** 摘一段 L0：太短的本地截头，否则调模型（summarizeOnce 与补摘共用） */
+async function summarizeL0(
+  store: Store,
+  config: LoadedConfig,
+  fetchImpl: typeof fetch | undefined,
+  segment: Segment,
+): Promise<void> {
+  const messages = store.segmentMessages(segment)
+  // 空段不该成为候选（nextSegmentToSummarize 的 JOIN 已经滤掉），真出现
+  // 了也不能往下走——抛出去会被 summarizeOnce 的 catch 吞掉，然后每次空闲 tick
+  // 重撞同一个候选，症状是「摘要不动了」且一行日志都没有
+  if (messages.length === 0) return
+  const estimated = messages.reduce((sum, m) => sum + estimateMessageTokens(m.parts), 0)
+  if (estimated < config.config.memory.summaryMinTokens) {
+    writeLocalL0(store, config, segment, messages)
+    return
+  }
+  await summarizeSegment(store, config, fetchImpl, segment)
+}
+
+/** 已关任务补摘做完的项目（进程内一次）。检测要扫三张表（某项目 2026-11-27 冷读
+ *  366ms），不能每次空闲都跑；修复后新的欠账只来自关闭排空连续失败，下次启动再补 */
+const backfillDone = new Set<string>()
+
+/**
+ * 补摘已关任务没摘完的 step（note task-close-aborted-tail-unsummarized）。修复前的
+ * 关闭在末轮 aborted/error 时不摘它，任务带着欠账合回：这些 step 没有任何摘要，
+ * 夹在拉过这段的会话的摘要之间成了实缝（chainable ③），合并链断开、碎片永久挂着。
+ * 摘出来的 L0 归任务；拉过那段的清掉记录重拉（copySegmentRoots 只复制新的）。
+ * 模型调用没进展就停（本进程不再试）；抛了（会话关了、库关了）不记完成，
+ * 下一个会话的空闲维护接着补。返回补了几条
+ */
+async function backfillClosedTasks(
+  store: Store,
+  config: LoadedConfig,
+  fetchImpl: typeof fetch | undefined,
+  folder: string,
+): Promise<number> {
+  if (backfillDone.has(folder)) return 0
+  const budget = config.config.memory.segmentTokens
+  let filled = 0
+  for (const owner of store.closedDebtOwners()) {
+    const view = store.closedTask(owner)
+    let seg = view.nextSegmentToSummarize(budget, null)
+    while (seg !== null) {
+      const before = view.newestSummaryId()
+      await summarizeL0(view, config, fetchImpl, seg)
+      if (view.newestSummaryId() === before) {
+        backfillDone.add(folder)
+        return filled
+      }
+      store.releasePulls(seg.from)
+      logRun({ ev: 'summary_backfill', folder, owner, from: seg.from, to: seg.to })
+      filled++
+      seg = view.nextSegmentToSummarize(budget, null)
+    }
+  }
+  backfillDone.add(folder)
+  return filled
+}
+
 /**
  * 主干维护（task-trunk 规则 10）。任何会话的空闲摘要还清 L0 债、段合回检查
  * （`store.mergeSegments`，同步、幂等）之后顺手做：主干超配额就跑合并循环，
  * 合完立刻生效——主干不发请求，没有前缀要保护。
- * 主干那套给新任务开场复制用（task.ts createTask），配额与任务相同所以正好放得下
+ * 主干那套给新任务开场复制用（task.ts createTask），配额与任务相同所以正好放得下。
+ * 先补已关任务的欠账：补了就当场让主干重拉（主任务与任务在各自的压缩点拉）
  */
 async function maintainTrunk(
   store: Store,
@@ -1600,6 +1681,7 @@ async function maintainTrunk(
   if (trunkBusy.has(folder)) return
   trunkBusy.add(folder)
   try {
+    if ((await backfillClosedTasks(store, config, fetchImpl, folder)) > 0) store.mergeSegments()
     const trunk = store.trunk()
     await mergeWhileDue(trunk, config, fetchImpl, { folder, owner: TRUNK, ratio })
     trunk.applyMerges()
@@ -1659,7 +1741,6 @@ async function summarizeSegment(
   config: LoadedConfig,
   fetchImpl: typeof fetch | undefined,
   segment: Segment,
-  eventsRoot: string,
 ): Promise<void> {
   const messages = store.segmentMessages(segment)
   if (messages.length === 0) return
@@ -1700,17 +1781,6 @@ async function summarizeSegment(
     store.finishSummary(id, out.description, out.name)
     finished = true
     store.writeLeaf(segment, { name: out.name, description: out.description, body: out.body })
-    // 摘要落库 → 顺手触发事件归类（v3：单次判断 + 原子落盘，见 archiver.ts
-    // 头注释）。闸内不吞——排队，跑完续（每批摘要恰好一次分类，不丢不过载）。
-    // 只挂 L0（新窗口摘要）；L1/L2 合并不触发——合并不产生新信息
-    const fresh: ArchiveSummary = {
-      name: out.name,
-      description: out.description,
-      body: out.body,
-      coversFrom: segment.from,
-      coversTo: segment.to,
-    }
-    queueEventArchive(eventsRoot, fresh, config, fetchImpl)
     // **不在这里翻 in_context**（2026-09-23 前缀不变式）。原来「碰头即上岗」：
     // 段头已卸就当场生效——摘要器在后台跑，翻一条 = 下一个请求的前缀在
     // 中段变一次、缓存从那里起全废。现在只落 ready，进场统一在压缩点
@@ -1718,61 +1788,6 @@ async function summarizeSegment(
   } finally {
     if (!finished) store.dropSummary(id)
   }
-}
-
-/** 归档并发闸：按 root 一把。跨 session 模块级——同一 folder 的两个
- *  session 实例（reload 前后）也共享这道闸 */
-const archivingRoots = new Set<string>()
-
-/** 待归档摘要队列（闸内不吞的代价）：跑完 finally 里续排。调用失败排回队尾
- *  重试一次（tries）——原来直接丢，9-26~30 约 2661 批里 10 批就此不进事件档案 */
-const pendingArchive = new Map<
-  string,
-  Array<{ s: ArchiveSummary; cfg: LoadedConfig; fetchImpl?: typeof fetch; tries: number }>
->()
-
-export function queueEventArchive(
-  root: string,
-  s: ArchiveSummary,
-  cfg: LoadedConfig,
-  fetchImpl?: typeof fetch,
-): void {
-  const q = (pendingArchive.get(root) ?? []).concat([
-    { s, cfg, ...(fetchImpl ? { fetchImpl } : {}), tries: 0 },
-  ])
-  pendingArchive.set(root, q)
-  if (archivingRoots.has(root)) return // 在跑：留在队列，跑完续
-  archivingRoots.add(root)
-  const drain = (): void => {
-    const next = pendingArchive.get(root)?.shift()
-    if (!next) {
-      pendingArchive.delete(root)
-      archivingRoots.delete(root)
-      return
-    }
-    void runEventArchive({
-      root,
-      summary: next.s,
-      config: next.cfg,
-      ...(next.fetchImpl ? { fetchImpl: next.fetchImpl } : {}),
-    })
-      .catch((e) => {
-        const retry = next.tries === 0
-        const message = e instanceof Error ? e.message : String(e)
-        logRun({
-          ev: 'archive',
-          folder: root,
-          action: 'failed',
-          retry,
-          steps: `${next.s.coversFrom}–${next.s.coversTo}`,
-          message,
-        })
-        if (retry) pendingArchive.get(root)?.push({ ...next, tries: 1 })
-        else console.error('[archiver] 归类失败（已重试一次，本批跳过）:', e)
-      })
-      .finally(drain)
-  }
-  drain()
 }
 
 /** 每个 folder+owner 上一次记下的合并停止状态（`原因|成员数`），mergeWhileDue 去重用 */
@@ -2264,10 +2279,10 @@ const systemPrompt = (
   /** 用户级 ~/.simple-code/AGENTS.md（全局 settings.json 同目录）。null = 不进段 */
   userAgents: string | null,
   notes: string | null,
-  /** 事件档案名称索引（proposals/events.md）。null = 空库不进段 */
-  events: string | null,
   /** 教训 name 清单（lessonNamesIndex）。null = 空库不进段 */
   lessons: string | null,
+  /** 个人助手角色段。null = 本项目不是助手 folder（条件拼，assistant.ts） */
+  assistantRole: string | null,
   env: NodeJS.ProcessEnv,
   /** 模型身份与能力，只挑状态行要用的四个标量——纯函数不背整个 config */
   model: { provider: string; name: string; contextWindow: number; images: boolean },
@@ -2285,7 +2300,7 @@ const systemPrompt = (
     // 2026-09-17 v2 拍板：开场先立图景（在哪跑/给谁干活/全貌去哪查），
     // 原来的「你是一个在终端里工作的编码助手」直接跳进规则、低估了面板形态
     (env.SIMPLE_CODE_DOC !== undefined
-      ? 'SC 自身的运作（上下文分区/记忆/审批/排障）任何目录可查：grep "<关键词>" "$SIMPLE_CODE_DOC"。'
+      ? 'SC 自身的运作（上下文分区/记忆/审批/排障/迁移）任何目录可查：grep "<关键词>" "$SIMPLE_CODE_DOC"。'
       : '') +
     `\n当前工作目录是 ${root}。\n` +
     `今天是 ${date}（本地时区）。` +
@@ -2295,27 +2310,23 @@ const systemPrompt = (
       : visionRelay
         ? '不支持图片：view_image 返回视觉副模型的文字转述，原图只存档。\n'
         : '不支持图片：view_image 只返回图片的格式与字节数。\n') +
-    `需要了解或修改项目时，用 bash 工具执行命令。\n\n## 过程汇报\n${PROGRESS_RULES}${contextRules(env)}${growthRules(lessons, env)}${toolRules(env)}${modelRules(env)}`
+    `需要了解或修改项目时，用 bash 工具执行命令。\n\n## 过程汇报\n${PROGRESS_RULES}${contextRules(env)}${growthRules(lessons)}${toolRules(env)}${modelRules(env)}`
   // 用户级在前、项目级在后，冲突以项目级为准（2026-09-29 拍板，三家同款
   // 叠放）。notes 段独立于 AGENTS.md——没有约定文件的项目照样可以记笔记
+  const withRole = assistantRole === null ? base : `${base}\n\n${assistantRole}`
   const withUser =
     userAgents === null
-      ? base
-      : `${base}\n\n以下是用户的个人约定（所有项目通用），来自 ~/.simple-code/AGENTS.md；与下面的项目约定冲突时以项目约定为准，与上面的内建段冲突时以内建段为准（发现冲突时告诉用户是哪两句）：\n\n${userAgents}`
+      ? withRole
+      : `${withRole}\n\n以下是用户的个人约定（所有项目通用），来自 ~/.simple-code/AGENTS.md；与下面的项目约定冲突时以项目约定为准，与上面的内建段冲突时以内建段为准（发现冲突时告诉用户是哪两句）：\n\n${userAgents}`
   const withAgents =
     agents === null
       ? withUser
       : `${withUser}\n\n以下是本项目的约定，来自 AGENTS.md；与上面的内建段冲突时以内建段为准（发现冲突时告诉用户是哪两句）：\n\n${agents}`
-  // notes / events 各自独立成段：notes 为 null 就只跳过 notes 段，**不该连
-  // events 段一起吞掉**——原来的提前 return 把两段串成了依赖链，有事件没
-  // 笔记的项目事件索引永远进不了 system prompt，还不报错
   const withNotes =
     notes === null
       ? withAgents
       : `${withAgents}\n\n## notes 索引（相关的读正文："$SIMPLE_CODE_NOTE" read <name>；新结论当场写：write；改："$SIMPLE_CODE_APPLY_PATCH" 改文件）：\n\n${notes}`
-  return events === null
-    ? withNotes
-    : `${withNotes}\n\n## 历史事件档案（按事归档、跨摘要窗口完整；检索："$SIMPLE_CODE_EVENT" search <关键词> / read <name>）：\n\n${events}`
+  return withNotes
 }
 
 /**
@@ -2335,10 +2346,6 @@ const toolRules = (env: NodeJS.ProcessEnv): string => {
   if (env.SIMPLE_CODE_MEMORY !== undefined)
     lines.push(
       '- 下钻历史会话用 "$SIMPLE_CODE_MEMORY" search/show（one session 全量落盘，细节随时可捞）。',
-    )
-  if (env.SIMPLE_CODE_EVENT !== undefined)
-    lines.push(
-      '- 历史事件档案（按事归档、跨摘要窗口完整）：查「之前那件事怎么做的」优先用 "$SIMPLE_CODE_EVENT" search <关键词> / read <name>，别拼摘要碎片。档案结论错了可点状订正：progress <name> "<一句话>"（追加进展）、describe（改描述）、rename（改名）、merge <new> <oldA> <oldB>（同战役碎片合并，正文全保留）——不重写正文。',
     )
   // LSP 分流行（2026-09-17 v2 拍板）：分流句+语言无关从 bash 描述挪到这里——
   // 与 APPLY_PATCH 分工对齐：工具约定管「该用哪个」，描述管「怎么写」
@@ -2388,7 +2395,7 @@ const contextRules = (env: NodeJS.ProcessEnv): string => {
     // 摘要按 step 窗口机械切分，横跨窗口边界的事会分进两份摘要——旧份停在
     // 「未完成」、做完的记录落在新份（turn-700 误报熔断未修的教训：引用旧份
     // 的快照当现状）。警示无条件在场：不依赖检索工具，git/notes 是盘上事实
-    '摘要按 step 窗口压缩，横跨边界的事会分进两份——旧摘要的「未完成/待办」是窗口结束时的快照，不是现状；凡「做没做过/改没改过」的结论，以 git、notes 与 events 为准，别引用摘要下结论。' +
+    '摘要按 step 窗口压缩，横跨边界的事会分进两份——旧摘要的「未完成/待办」是窗口结束时的快照，不是现状；凡「做没做过/改没改过」的结论，以 git、notes 为准，别引用摘要下结论。' +
     // 写到哪（2026-10-30）：原句括号里只列 AGENTS.md，用户一让记住就落进去
     // （某真实项目 t78/t8382/t8395 三次被用户撤回）。判据只取产品机制推得出的：
     // AGENTS.md 每轮全价常驻、有额度，note 索引常驻、正文按需——所以默认
@@ -2410,7 +2417,7 @@ const contextRules = (env: NodeJS.ProcessEnv): string => {
     // 步（2026-09-23 用户拍板补进，放宽 t264 的「仅点名」）：记忆类回答
     // 「发生过什么」，skill 回答「该怎么做」——不知道怎么做也是不确定的
     // 常见形态，查一次比瞎做便宜
-    '碰到不确定的事按此顺序求证：先查记忆（memory 的 turns、note、event、lesson——之前怎么做的、定过什么、吃过的亏）与 skill（该怎么做），再看代码与 git log（现在是什么样、怎么变成这样的）；两步都过仍无法确定的，停下来问用户，不要用猜测填补。' +
+    '碰到不确定的事按此顺序求证：先查记忆（memory 的 turns、note、lesson——之前怎么做的、定过什么、吃过的亏）与 skill（该怎么做），再看代码与 git log（现在是什么样、怎么变成这样的）；两步都过仍无法确定的，停下来问用户，不要用猜测填补。' +
     // 方案检索（2026-10-09 websearch ${ENV} 事故）：求证链的入口是「碰到
     // 不确定的事」，而自信的误判不产生不确定感，条件句拦不住（09-23 注释
     // 「想不起来的人没有模糊感」的另一半）。不列领域清单——事故的领域
@@ -2427,7 +2434,7 @@ const contextRules = (env: NodeJS.ProcessEnv): string => {
     // 全价」——换个目录就不知道自己在花钱，会往 AGENTS.md 猛写、把该记 note
     // 的塞进常驻区。只写「谁常驻/谁不常驻」的相对关系，不写 2048/30 条这类
     // 参数：数字会变，写进 prompt 就是第二处真相，细节归 DOC（§1 常驻层）
-    '常驻上下文（每轮全价重发）：内建段 + 两份 AGENTS.md 全文 + 普通记录/教训/事件索引 + 入选原则的判断与边界 + 当前 goal 四节 + wiki 词条目录页；其余正文与依据按需 read。放不进 AGENTS.md 的内容拆进 notes，别硬塞常驻区。' +
+    '常驻上下文（每轮全价重发）：内建段 + 两份 AGENTS.md 全文 + 普通记录/教训索引 + 入选原则的判断与边界 + 当前 goal 四节 + wiki 词条目录页；其余正文与依据按需 read。放不进 AGENTS.md 的内容拆进 notes，别硬塞常驻区。' +
     // 〔recall〕线索行（recall 提案 §5）：装配期机械贴在用户消息后的碰撞
     // 结果。不说明的话模型会把它当用户的话或权威指令——它是证据不是结论
     '用户消息尾部可能出现〔recall〕行：系统按词面撞出的记忆线索，撞到≠相关——真相关就顺着 read/search 下钻，不相关直接忽略，不要复述它。' +
@@ -2446,11 +2453,11 @@ const contextRules = (env: NodeJS.ProcessEnv): string => {
  * 写入门槛「失败 ≥2 次后成功」是噪音过滤器：一次成功的常规操作和纯失败
  * 都不值得记（t250 webview 弹层之战的设计沉淀）。
  */
-const growthRules = (lessons: string | null, env: NodeJS.ProcessEnv): string =>
+const growthRules = (lessons: string | null): string =>
   '\n\n## 经验沉淀\n' +
   // 教训清单（2026-09-17 方案 A）：name 即症状句，看得见才会想起查——
   // 零注入时期实测只写不读（write 60 / read 9），清单把复用链路接回来。
-  // 压缩点换新（与 notes/events 索引同点）：新教训在原文还热时不进清单
+  // 压缩点换新（与 notes 索引同点）：新教训在原文还热时不进清单
   '①教训（name 即症状，调试受挫先对着清单看一眼，查法见工具约定）：' +
   (lessons === null
     ? '见下方 note 教训分组；未列出不等于不存在，NOTE search 可查。'
@@ -2474,12 +2481,7 @@ const growthRules = (lessons: string | null, env: NodeJS.ProcessEnv): string =>
   // 常驻推论（t885）：①的 name、③的 description 是索引行，每轮全价重发；
   // 正文只在 read 时才进。模型不知道这个落差时会把力气花在正文、把
   // description 写成标题的同义反复——而那行才是「将来会不会点开」的唯一依据
-  '普通记录的 description 与教训的 name 是常驻索引行，写成检索线索；原则/目标常驻指定章节，依据与经过按需 read。\n' +
-  // ④机制说明非动作（2026-09-17 v2 拍板）：event 的写入是 archiver 在压缩点
-  // 自动跑的，模型只读——补齐全家福（教训/技能/note/事件四层沉淀各自怎么进出）
-  (env.SIMPLE_CODE_EVENT !== undefined
-    ? '④事件归档：压缩点由 archiver 自动按事归档，跨摘要窗口完整——查「之前那件事怎么做的」优先 `"$SIMPLE_CODE_EVENT" search`（详见工具约定）。完成某 event 挂账的下一步时，当场 progress 闭环一行。'
-    : '')
+  '普通记录的 description 与教训的 name 是常驻索引行，写成检索线索；原则/目标常驻指定章节，依据与经过按需 read。\n'
 
 /**
  * 模型身份的操作事实（产品内置）。模型不知道「用户可以随时换掉自己」时，

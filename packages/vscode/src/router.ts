@@ -77,6 +77,8 @@ export type Router = {
   gatewaySend: (folder: string, owner: string, text: string) => string | null
   /** 网关急停（§5.4 stop） */
   gatewayStop: (folder: string, owner: string) => boolean
+  /** 窗口与网关（重）连上（M2）：各 bridge 补发跨项目任务未送达的回执 */
+  resendXResults: () => void
   /** 机器人上点某条：切到目录，再让 webview 选中任务。webview 还没就绪
    *  （面板刚被 focus 命令拉起）就等 ready 后再做 */
   focus: (folder: string, task: string | null) => void
@@ -245,10 +247,18 @@ export function createRouter(deps: RouterDeps): Router {
       }
     },
 
-    dispatchFromAgent: async ({ root, brief, owner, model, lean, goal }) => {
+    dispatchFromAgent: async ({ root, brief, owner, model, lean, goal, origin }) => {
       const b = bridges.get(root)
       if (!b) return { ok: false, error: `本窗口没有打开「${root}」的 SC 会话` }
-      return b.dispatchFromAgent(brief, owner, model, lean, goal)
+      return b.dispatchFromAgent({
+        brief,
+        owner,
+        ...(model !== undefined ? { model } : {}),
+        ...(lean ? { lean: true } : {}),
+        ...(goal ? { goal: true } : {}),
+        // 跨项目派发（M2）：网关入口带的来源——透传给目标目录的 bridge
+        ...(origin !== undefined ? { origin } : {}),
+      })
     },
 
     taskModels: async ({ root }) => {
@@ -298,6 +308,10 @@ export function createRouter(deps: RouterDeps): Router {
     gatewayStop: (folder, owner) => {
       const b = bridges.get(folder)
       return b !== undefined && b.stopOwner(owner)
+    },
+
+    resendXResults: () => {
+      for (const b of bridges.values()) b.resendXResults()
     },
 
     focus: (folder, task) => {

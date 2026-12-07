@@ -74,7 +74,7 @@ const state: ToWebview = {
   effortOverridden: false,
   presets: [],
   summaryInContext: true,
-  approvalOn: true,
+  attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
 }
@@ -230,9 +230,10 @@ describe('上下文面板 V2 版式', () => {
           presets: [],
           imagesEnabled: false,
           contextWindow: 0,
-          approvalOn: true,
+          pullSegments: false,
+          attendance: 'attended',
           summaryInContext: false,
-        } satisfies never,
+        },
       ],
     })
     app.clickTab('调研')

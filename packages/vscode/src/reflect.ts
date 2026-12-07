@@ -27,9 +27,9 @@ export const REFLECT_TASK_BOOK = `反思
 
 你是独立任务（非 fork）：上下文里只有已合回的历史摘要（低分辨率），
 没有主会话的 live 行。检索是主通道：turns jsonl 全量在磁盘
-（.simple-code/memory/turns/，不截断）、notes/events 可 grep。
+（.simple-code/memory/turns/，不截断）、notes 可 grep。
 摘要里「未完成/待办」是窗口结束时的快照，不是现状——下结论以
-git、notes 与 events 为准，别引用摘要断言「做没做过」。
+git、notes 为准，别引用摘要断言「做没做过」。
 
 ## 执行纪律（两个读段通用）
 
@@ -55,17 +55,12 @@ git、notes 与 events 为准，别引用摘要断言「做没做过」。
 
 - note：记忆里知道前提消失的（版本已发、架构已改、结论被实测推翻）
   → superseded 候选。不合并不删除。
-- event：「说好的下一步后来做了」→ progress 闭环候选。同战役碎片 →
-  merge 候选，证据必须命令级可查，任一：① 两条正文互相印证 + 时间
-  相邻；② 旧条 lastRead/updated 距新条 created 跨过 180 天线 + 主题
-  同一；③ 同一产物（同批 commit、同一文件）。名字像不是证据；
-  周期性复发是同一战役的 progress——先想闭环，再想合并。
 - lesson：只捡明显漏网的（日常纪律「失败 ≥2 次当场 write」覆盖增量）。
 - 打捞：记忆里最近的拍板、notes 无对应条目的 → 新 note 候选；条目
   在但缺新拍板内容的 → 更新候选（活文档补内容，不是 superseded）。
 
 挂账检测：grep 复合词（待补/待定/待验证/待用户/挂账——裸「待」
-全是「等待」级噪声）做候选，用 notes/events 正文与 git 裁决——
+全是「等待」级噪声）做候选，用 notes 正文与 git 裁决——
 摘要里的挂账只是快照，只当候选生成器，不当判据。
 
 定词条（轻扫结果 + 常驻索引 + 近期摘要）：
@@ -73,8 +68,8 @@ git、notes 与 events 为准，别引用摘要断言「做没做过」。
   verified，跑 git log --oneline <verified>..HEAD -- <files>，有提交
   就是到期——代码变了，词条可能过时（不是 git 仓库：verified 记的
   是日期，用 find <files> -newermt <日期> 判断）。
-- 新建：新素材（上次 memory-reflect-* event 的 created 之后新建的
-  note/lesson/event）涉及的机制，已有词条的并入那条（算到期）；没有
+- 新建：新素材（上次 memory-reflect-* 的 created 之后新建的
+  note/lesson）涉及的机制，已有词条的并入那条（算到期）；没有
   词条的取碎片量最大的一簇新建，同分选最近的战役。每次最多新建一条。
 到期的全做；多到一轮做不完，按提交数从多到少做，剩下的列进报告。
 处理哪些词条、各自的理由写进报告开头——治理需要知道这次反思做了什么。
@@ -119,16 +114,12 @@ git、notes 与 events 为准，别引用摘要断言「做没做过」。
 search 定位 turn 作据、在 progress 行注明证据形态；「没再复现」
 不是复验。闭环与更新候选落笔前先读目标正文核挂账——索引描述
 滞后是常态，轻扫的 flag 只是嫌疑。证据不足的放弃并记录原因，
-不降格写入。写入顺序：先碎片（progress/补正文），后词条，最后
-收尾 event——词条要引的碎片得先落。
+不降格写入。写入顺序：先碎片（补正文），后词条——词条要引的碎片得先落。
 
 - note：新结论直接 write；已有条目缺新结论的用 patch 补正文（活文档
   更新）；superseded 用 patch 在头部加 status:、by:。纯末尾追加
   apply_patch 匹配脆弱，cat >> 前备份到 .simple-code/tmp/、追加后
   diff 校验。
-- event：闭环 progress <name> "<一句话>"；碎片 merge（旧文件先
-  cp 到 .simple-code/tmp/event-merge-backup-$(date +%s)/，events
-  通常不入 git，删了没有退路）；遗漏的事件补录。
 - lesson："$SIMPLE_CODE_NOTE" write --type lesson（Markdown 五段格式）。
 - principle：可提出候选、补依据；必须核对原话，不能将自己的推断当用户认可。
 - goal：不因整理记忆而切换当前目标；仅按明确要求订正，不自判主观目标完成。
@@ -148,8 +139,8 @@ search 定位 turn 作据、在 progress 行注明证据形态；「没再复现
   重名的写带目录的路径）——主任务碰这些文件时，系统靠 description 里
   的文件名提醒它来读这条。
 - 正文四节：## 现在怎么工作、## 为什么这样、## 坑、## 没解决的。写
-  现状，不写经过（经过在 event 里），被推翻的旧做法只在「为什么这样」
-  里一句带过。每句带出处：note/lesson/event 名、commit 短 hash 或
+  现状，不写经过（经过在 git log / turns），被推翻的旧做法只在「为什么这样」
+  里一句带过。每句带出处：note/lesson 名、commit 短 hash 或
   文件:行号——碎片里没有、代码里也查不到的不写。
 - 目录页 .simple-code/notes/wiki/index.md：按大块分组（## 面板、## 审批
   ……），每个现行词条一行「- <名字> — <一句话讲什么>（主要文件）」，作废
@@ -172,13 +163,13 @@ search 定位 turn 作据、在 progress 行注明证据形态；「没再复现
 新建的文件，必要时对照 diff 与来源原文，不能只看工具返回「成功」：
 - 改动是否落在正确位置，新旧结论是否仍冲突，是否引入了无来源推断。
 - 词条每句的出处查得到：commit 用 git cat-file -t <hash>、文件:行号
-  用 sed -n 看、note/lesson/event 名在库里；files 里的文件都在；
+  用 sed -n 看、note/lesson 名在库里；files 里的文件都在；
   综述 by: 指向的词条在。
 - "$SIMPLE_CODE_NOTE" lint 清零：目录页漏列/多列、[[链接]]断、别名重复、
   头部缺 files/verified（apply_patch 改到词条目录时输出末尾也会附这份检查）。
 - 报告中的文件、条数、完成状态是否与实际落盘一致。
 发现错误当场订正，再复读改动处；不能确认的明确写「未核实」，不把
-部分完成报成全部完成。收尾 event 写完也复读。
+部分完成报成全部完成。收尾文件写完也复读。
 
 ## 第五步：自我诊断（必做）
 

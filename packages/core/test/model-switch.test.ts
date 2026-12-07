@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { listModels, loadConfig, selectModel } from '../src/config/load.ts'
 import type { AgentEvent } from '../src/events.ts'
@@ -678,5 +679,35 @@ describe('切换事件告知（2026-10-17 甲案）', () => {
     task.beginTurn({ model: 'beta/b-one', effort: null })
     expect(task.lastTurnModel()).toBe('beta/b-one')
     expect(main.lastTurnModel()).toBe('alpha/a-small')
+  })
+})
+
+describe('预算基线的模型口径（usage_baseline.model，2026-11-30）', () => {
+  it('写进库的 model 是发请求的那个模型（provider/name），换模型后跟着换', async () => {
+    // store 按 model 过滤基线（换了模型 tokenizer 不同，旧基线失真）。这里锁住
+    // 写侧接线：与 send 读取时传的 modelId(config) 同口径，否则永远对不上
+    const { dir, globalPath } = await workspace()
+    const s = scripted([says('一'), says('二')])
+    const session = await getSession(dir, {
+      globalPath,
+      env: ENV,
+      tools: [fakeTool()],
+      stream: s.stream,
+      skipLock: true,
+    })
+    const savedModel = () => {
+      const db = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'), { readOnly: true })
+      const rows = db.prepare(`SELECT model FROM usage_baseline WHERE owner = ''`).all()
+      db.close()
+      return rows.map((r) => (r as { model: string }).model)
+    }
+
+    await drain(session.send('第一句'))
+    expect(savedModel()).toEqual(['alpha/a-small'])
+
+    session.setModel({ provider: 'beta', model: 'b-one' })
+    await drain(session.send('第二句'))
+    expect(savedModel()).toEqual(['beta/b-one'])
+    await session.close()
   })
 })

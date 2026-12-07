@@ -5,8 +5,8 @@ import {
   readFileSync,
   type WriteStream,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
-import type { Message, Part } from '../llm/types.ts'
+import { dirname, join, resolve } from 'node:path'
+import type { Message, Part, Usage } from '../llm/types.ts'
 import type {
   AsyncCue,
   LiveMessage,
@@ -28,6 +28,7 @@ import { type Leaf, leafName, readLeavesByCovers, writeLeaf as writeLeafFile } f
 import { MIGRATIONS, SCHEMA } from './schema.sql.ts'
 import { syncSearchIndex } from './search-index.ts'
 import {
+  closedDebtOwners,
   copySegmentRoots,
   currentSegment,
   manifestPullSegments,
@@ -35,6 +36,7 @@ import {
   openSegment,
   pullableSegments,
   registerLegacySegments,
+  releasePulls,
   type SegmentRow,
   segmentForTurn,
   TRUNK,
@@ -177,6 +179,12 @@ export type Store = {
    */
   nextSegmentToSummarize(budgetTokens: number, activeTurn: number | null): Segment | null
   /**
+   * 这个会话域不会再续接（任务关闭、已关任务补摘）：以 aborted/error 结束的末轮
+   * 也按结束切。不 seal 的话关闭排空摘不到它——边跑边关必中（interrupt 让末轮成
+   * aborted），任务带着欠账合回（note task-close-aborted-tail-unsummarized）
+   */
+  seal(): void
+  /**
    * 删掉一行摘要。只用来收拾**没能生成完**的行（pending / generating）。
    *
    * 不删的话那一段 step 就永远补不上：`nextSegment` 算「已覆盖」时不看 status，
@@ -306,7 +314,7 @@ export type Store = {
    */
   liveTurnModels(): (string | null)[]
   /**
-   * system prompt 四个磁盘源段的快照（agents 是 clamp 后的；null = 该段
+   * system prompt 三个磁盘源段的快照（agents 是 clamp 后的；null = 该段
    * 不进 prompt，与 readNotesIndex 等的 null 语义一致）。建会话时缓存还
    * 热就沿用，见 schema.sql.ts prompt_snapshot 的表注释
    */
@@ -314,19 +322,24 @@ export type Store = {
     agents: string | null
     userAgents: string | null
     notes: string | null
-    events: string | null
     lessons: string | null
   } | null
   writePromptSnapshot(snap: {
     agents: string | null
     userAgents: string | null
     notes: string | null
-    events: string | null
     lessons: string | null
   }): void
   /** 前缀不变式基线（prefix-guard.ts）：本会话域上一次请求的指纹 JSON */
   readPrefixBaseline(): string | null
   writePrefixBaseline(fingerprint: string): void
+  /**
+   * 预算基线的真实用量（见 schema.sql.ts 的 usage_baseline 注释）。null =
+   * 没有记录（新库 / 从没跑过）或记录是别的模型数的，调用方按「没有基线」处理。
+   * model 用 `provider/name` 全身份，与 TurnMeta.model 同口径
+   */
+  readUsageBaseline(model: string): { usage: Usage; anchor: string } | null
+  writeUsageBaseline(usage: Usage, anchor: string, model: string): void
   /**
    * 前缀改写放行票（prefix-guard.ts 的 ticket）：set 落票、take 读并删。
    * 按 owner 分票——主任务和任务各压各的，谁的票只放行谁的下一次请求
@@ -367,6 +380,14 @@ export type Store = {
   withTurns(messages: Message[]): LiveMessage[]
   /** summaries 表全部行。调用方自己按 `inContext` 过滤 */
   summaries(): Summary[]
+  /**
+   * 只取在场行（`in_context = 1`），顺序同 `summaries()`。每步拼装只用得到
+   * 这些——全量读要把已被替代的几千行也转成对象，大库每次 40–140ms，一步
+   * 读好几遍（2026-11-25 某项目 压测：可见 8888 行、在场 77 行，50ms → 3ms）
+   */
+  inContextSummaries(): Summary[]
+  /** 可见行里最大的 id，没有行时为 0。kickSummary 靠它判断「摘要有没有进展」 */
+  newestSummaryId(): number
   /** 全部 cue 行（turn → 成品行）。渲染是纯函数读，任务视角也读对话行——
    *  继承轮带着它的 cue 一起被继承，语义一致。2026-10-14 起不再写入
    *  （cue.ts 换芯为关键词异步注入，走 async_cues），历史行继续渲染 */
@@ -416,7 +437,8 @@ export type Store = {
   unloadedSteps(): Set<number>
   /** 摘要生成完了。**只动这两个字段**，别顺手改 in_context——生效是 3b-2 的事 */
   finishSummary(id: number, text: string, name: string): void
-  /** 标记开始生成。分出来是为了让「同时只有一个在跑」这件事在库里也看得见 */
+  /** 标记开始生成。分出来是为了让「同时只有一个在跑」这件事在库里也看得见。
+   *  同时登记为本进程在途：兄弟会话开库的清理跳过它（dropUnfinishedSummaries） */
   startSummary(id: number): void
   /**
    * 合并落库（§9.1 的「合并」，**只写这里，context 不动**）：插入上层行，
@@ -447,6 +469,13 @@ export type Store = {
    * 维护那套压好的摘要（summaries/gapHasContent/recordMerge/applyMerges）
    */
   trunk(): Store
+  /** 已关任务的视角（补摘用，session.ts backfillClosedTasks）：同一连接、owner=任务、
+   *  已 seal。forkTurn 取 0——只摘它自己的轮，老 v3 任务继承的主任务轮不归它摘 */
+  closedTask(owner: string): Store
+  /** 已关任务里还有 step 没摘的那些（segments.ts closedDebtOwners） */
+  closedDebtOwners(): string[]
+  /** step 所在段补了摘要：清掉拉过这段的记录，让它们重拉（segments.ts releasePulls） */
+  releasePulls(step: number): void
   /** 有没有可拉的段（已合回、别人的、号比自己当前段低、没拉过）——压缩点的触发条件之一 */
   pullPending(): boolean
   /** 压缩点调：把可拉的段的摘要复制成自己的（规则 5），返回复制的行数 */
@@ -504,7 +533,8 @@ export function openStore(folderPath: string, opts: { task?: TaskScope } = {}): 
   mkdirSync(rawDir, { recursive: true })
   mkdirSync(turnsDir, { recursive: true })
 
-  const db = openDb(join(dir, 'state.db'))
+  const dbPath = resolve(dir, 'state.db')
+  const db = openDb(dbPath)
   db.exec(SCHEMA)
   migrate(db)
   backfillMessageOwner(db)
@@ -512,7 +542,7 @@ export function openStore(folderPath: string, opts: { task?: TaskScope } = {}): 
   // summaries.archive_path 的老平铺指路牌——那是模型点名读的路径，
   // 留着死链等于迁移自己制造「No such file」
   if (migrateToBuckets(dir) > 0) rewriteLegacyArchivePaths(db)
-  dropUnfinishedSummaries(db)
+  dropUnfinishedSummaries(db, inflightOf(dbPath))
   repairAppliedChains(db)
 
   /**
@@ -575,6 +605,10 @@ function buildStore(
 ): Store {
   // ── 会话域派生物 ──
   let trunkView: Store | null = null
+  /** seal() 之后：异常结束的末轮不再按「可能续接」留着不摘 */
+  let sealed = false
+  /** 本进程在途摘要登记（与 openStore 同一个键，见 dropUnfinishedSummaries） */
+  const inflight = inflightOf(resolve(dir, 'state.db'))
   /** 段的 owner 键（segments.ts）：主任务 ''，主干 'trunk' */
   const segKey = scope?.owner ?? ''
   /** 只拉号比自己当前段低的（规则 5）。主干没有请求前缀，全拉；还没开过段的
@@ -968,13 +1002,20 @@ function buildStore(
       nextSegment(
         db,
         budgetTokens,
-        activeTurn ?? openAbnormalTurn(db, turnCond),
+        activeTurn ?? (sealed ? null : openAbnormalTurn(db, turnCond)),
         stepVis,
         sumVis,
         ownerEq,
       ),
 
+    seal: () => {
+      sealed = true
+    },
+
     dropSummary: (id) => {
+      // 先注销再删：会话关了请求才回来时库已关，写会抛——注销跟着丢的话这行
+      // 在本进程里永远不被清，一直占着它盖的 step（finishSummary 抛了也走这里）
+      inflight.delete(id)
       db.run(`DELETE FROM summaries WHERE id = ? AND in_context = 0`, id)
     },
 
@@ -1187,8 +1228,12 @@ function buildStore(
         ended_at: string | null
         responded_at: string
       }>(
+        // CROSS JOIN 固定 steps 作外层：按 id 倒序扫，碰到第一条可见且有回复
+        // 的 step 即停。普通 JOIN 时规划器会走 turns_owner → steps_turn 把主任务
+        // 全部 step 取出再 TEMP B-TREE 排序——2026-11-28 某项目 副本冷 1.5–1.8s
+        // （CROSS JOIN 0.3ms），getSession 每次都跑，面板切目录一次卡一下
         `SELECT turns.started_at, elapsed_ms, ended_at, s.started_at AS responded_at
-         FROM steps s JOIN turns ON turns.id = s.turn_id
+         FROM steps s CROSS JOIN turns ON turns.id = s.turn_id
          WHERE ${turnCond} AND EXISTS (
            SELECT 1 FROM messages WHERE step_id = s.id AND role = 'assistant'
          ) ORDER BY s.id DESC LIMIT 1`,
@@ -1211,28 +1256,28 @@ function buildStore(
         agents: string | null
         userAgents: string | null
         notes: string | null
-        events: string | null
         lessons: string | null
       }>(
-        `SELECT agents, user_agents AS userAgents, notes, events, lessons FROM prompt_snapshot WHERE owner = ?`,
+        `SELECT agents, user_agents AS userAgents, notes, lessons FROM prompt_snapshot WHERE owner = ?`,
         scope?.owner ?? '',
       )[0]
       return row ?? null
     },
 
     writePromptSnapshot: (snap) => {
+      // events 列已停用（2026-12-04 停归档）：不再写入，upsert 时清掉
+      // 停更前落下的旧值
       db.run(
-        `INSERT INTO prompt_snapshot (owner, agents, user_agents, notes, events, lessons, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO prompt_snapshot (owner, agents, user_agents, notes, lessons, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(owner) DO UPDATE SET
            agents = excluded.agents, user_agents = excluded.user_agents, notes = excluded.notes,
-           events = excluded.events, lessons = excluded.lessons,
+           lessons = excluded.lessons, events = NULL,
            updated_at = excluded.updated_at`,
         scope?.owner ?? '',
         snap.agents,
         snap.userAgents,
         snap.notes,
-        snap.events,
         snap.lessons,
         new Date().toISOString(),
       )
@@ -1251,6 +1296,61 @@ function buildStore(
            fingerprint = excluded.fingerprint, updated_at = excluded.updated_at`,
         scope?.owner ?? '',
         fingerprint,
+        new Date().toISOString(),
+      )
+    },
+
+    readUsageBaseline: (model) => {
+      const row = db.all<{
+        input_tokens: number
+        output_tokens: number
+        cache_creation_tokens: number
+        cache_read_tokens: number
+        reasoning_tokens: number
+        anchor: string
+      }>(
+        `SELECT input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+                reasoning_tokens, anchor
+           FROM usage_baseline WHERE owner = ? AND model = ?`,
+        scope?.owner ?? '',
+        model,
+      )[0]
+      if (!row) return null
+      return {
+        usage: {
+          inputTokens: row.input_tokens,
+          outputTokens: row.output_tokens,
+          cacheCreationInputTokens: row.cache_creation_tokens,
+          cacheReadInputTokens: row.cache_read_tokens,
+          reasoningTokens: row.reasoning_tokens,
+        },
+        anchor: row.anchor,
+      }
+    },
+
+    writeUsageBaseline: (usage, anchor, model) => {
+      db.run(
+        `INSERT INTO usage_baseline (owner, input_tokens, output_tokens,
+                                     cache_creation_tokens, cache_read_tokens,
+                                     reasoning_tokens, anchor, model, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(owner) DO UPDATE SET
+           input_tokens = excluded.input_tokens,
+           output_tokens = excluded.output_tokens,
+           cache_creation_tokens = excluded.cache_creation_tokens,
+           cache_read_tokens = excluded.cache_read_tokens,
+           reasoning_tokens = excluded.reasoning_tokens,
+           anchor = excluded.anchor,
+           model = excluded.model,
+           updated_at = excluded.updated_at`,
+        scope?.owner ?? '',
+        usage.inputTokens,
+        usage.outputTokens,
+        usage.cacheCreationInputTokens,
+        usage.cacheReadInputTokens,
+        usage.reasoningTokens,
+        anchor,
+        model,
         new Date().toISOString(),
       )
     },
@@ -1365,6 +1465,11 @@ function buildStore(
       }))
     },
     summaries: () => loadSummaries(db, sumVis),
+    inContextSummaries: () => loadSummaries(db, `(${sumVis}) AND in_context = 1`),
+    newestSummaryId: () => {
+      const sql = `SELECT MAX(id) AS id FROM summaries WHERE ${sumVis}`
+      return db.all<{ id: number | null }>(sql)[0]?.id ?? 0
+    },
 
     /** 缝 (from, to) 开区间里有没有内容痕迹：可见消息行，或外主（不是自己的
      * 轮）的有消息的 steps。pickMergeGroup 跨缝前的第②③道保险（第①道它自己
@@ -1489,9 +1594,11 @@ function buildStore(
 
     startSummary: (id) => {
       db.run(`UPDATE summaries SET status = 'generating' WHERE id = ?`, id)
+      inflight.add(id)
     },
 
     finishSummary: (id, text, name) => {
+      inflight.delete(id)
       // name 跟 text 一起写：两样是模型**一次**生成的，分两条 UPDATE 的话
       // 中间崩溃会留下「描述换成真的了、标题还是占位」的行
       db.run(
@@ -1628,6 +1735,23 @@ function buildStore(
 
     trunk: () => (trunkView ??= buildStore(db, folderPath, dir, turnsDir, TRUNK_SCOPE, () => {})),
 
+    closedTask: (owner) => {
+      const view = buildStore(
+        db,
+        folderPath,
+        dir,
+        turnsDir,
+        { owner, forkTurn: 0, inheritCeil: 0 },
+        () => {},
+      )
+      view.seal()
+      return view
+    },
+
+    closedDebtOwners: () => closedDebtOwners(db),
+
+    releasePulls: (step) => releasePulls(db, step),
+
     pullPending: () => pullEnabled() && pullableSegments(db, segKey, pullBelow(), true).length > 0,
 
     pullSegments: () => {
@@ -1744,9 +1868,37 @@ function backfillMessageOwner(db: Db): void {
  * L0 合并从此起不来（2026-09-03 真机验证确认）。
  *
  * 删掉之后那一段自然重新成为候选，下一次空闲补摘。摘要是纯派生数据。
+ *
+ * ## 本进程正在生成的行不删（`inflight`）
+ *
+ * 同一个库，同进程里有主任务和若干任务会话，任何一次 getSession 都会走到
+ * 这里。原来不分会话一律删，把兄弟会话**正在生成**的行也删了：那边请求回来
+ * finishSummary 更新 0 行，`newestSummaryId` 不涨，kickSummary 判「没进展」
+ * 停掉续链。ea9267a 去掉空闲重排之前，3 秒后再踢一次就补回来了；之后债一直
+ * 留到任务关闭当场补，关闭 25–42s（2026-11-26 某项目：切走目录 → 任务轮
+ * 结束回调主任务 → 主任务会话重建开库，正赶上任务的摘要在生成，note
+ * sibling-open-drops-inflight-summary）。
  */
-function dropUnfinishedSummaries(db: Db): void {
-  db.run(`DELETE FROM summaries WHERE status IN ('pending', 'generating') AND in_context = 0`)
+function dropUnfinishedSummaries(db: Db, inflight: ReadonlySet<number>): void {
+  const keep = [...inflight]
+  db.run(
+    `DELETE FROM summaries WHERE status IN ('pending', 'generating') AND in_context = 0
+       AND id NOT IN (${keep.map(() => '?').join(',')})`,
+    ...keep,
+  )
+}
+
+/** 本进程里正在生成的摘要行 id，按库文件分（一个进程开着多个目录的库）。
+ *  startSummary 登记，finishSummary / dropSummary 注销 */
+const inflightSummaries = new Map<string, Set<number>>()
+
+function inflightOf(dbPath: string): Set<number> {
+  let ids = inflightSummaries.get(dbPath)
+  if (!ids) {
+    ids = new Set()
+    inflightSummaries.set(dbPath, ids)
+  }
+  return ids
 }
 
 /** root 的覆盖范围内有没有**别的**还在 context 里的行——没有它就没什么可
@@ -2146,14 +2298,14 @@ type SummaryRow = {
  * 不让 SQL 结果集的形状漏进上层——`assembleContext` 是纯函数，不该知道
  * 数据是从 SQLite 来的（CLAUDE.md §3.2 的同类理由）。
  */
-function loadSummaries(db: Db, sumVis: string): Summary[] {
+function loadSummaries(db: Db, where: string): Summary[] {
   return db
     .all<SummaryRow>(
       `SELECT id, level, covers_from, covers_to, text, status, in_context, superseded_by,
               head, archive_path, name, owner, source,
               (SELECT turn_id FROM steps WHERE id = covers_from) AS turn_from,
               (SELECT turn_id FROM steps WHERE id = covers_to) AS turn_to
-       FROM summaries WHERE ${sumVis} ORDER BY covers_from, level`,
+       FROM summaries WHERE ${where} ORDER BY covers_from, level`,
     )
     .map((row) => ({
       id: row.id,

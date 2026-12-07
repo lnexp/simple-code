@@ -55,9 +55,10 @@ const state = (running: boolean): ToWebview => ({
   effort: 'high',
   effortOverridden: false,
   presets: [],
-  approvalOn: true,
+  attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
 })
 
 /** 截图里那个形状：说明 → 命令 → 说明 → 命令 → 最终回答 */
@@ -250,7 +251,9 @@ describe('跑着时插话', () => {
           presets: [],
           imagesEnabled: false,
           contextWindow: 0,
-          approvalOn: true,
+          summaryInContext: true,
+          pullSegments: false,
+          attendance: 'attended',
         },
       ],
     })

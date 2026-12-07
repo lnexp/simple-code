@@ -565,7 +565,11 @@ describe('tool_result 带图：换道（web-tools D4）', () => {
       },
     ]).filter((m) => m.role !== 'system')
     expect(messages.map((m) => m.role)).toEqual(['tool', 'tool', 'user'])
-    expect(messages[0]).toEqual({ role: 'tool', tool_call_id: 'call_0', content: '图片 image/png，123 字节' })
+    expect(messages[0]).toEqual({
+      role: 'tool',
+      tool_call_id: 'call_0',
+      content: '图片 image/png，123 字节',
+    })
     expect(messages[1]).toEqual({ role: 'tool', tool_call_id: 'call_1', content: 'ok' })
   })
 

@@ -29,6 +29,7 @@ const state: ToWebview = {
   imagesEnabled: true,
   attendance: 'attended',
   contextWindow: 256000,
+  summaryInContext: true,
 }
 
 const taskState = (name: string) => ({
@@ -41,7 +42,9 @@ const taskState = (name: string) => ({
   presets: [],
   imagesEnabled: false,
   contextWindow: 0,
-  attendance: 'attended',
+  summaryInContext: true,
+  pullSegments: false,
+  attendance: 'attended' as const,
 })
 
 const card = (id: number, task?: string, folder = FOLDER): ToWebview => ({

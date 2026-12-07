@@ -985,14 +985,14 @@ describe('bash 入参 desc → 工具条标题位（2026-09-28）', () => {
 
   // glm 照官方 Bash 工具的参数名写 description（真实项目入参）
   const glmInput = {
-    command: 'grep -rn "writeChunk" knowledge-server/src/test/ | head -4',
-    description: '定位 writeChunk 所在测试文件',
+    command: 'grep -rn "parseChunk" server-demo/src/test/ | head -4',
+    description: '定位 parseChunk 所在测试文件',
     timeout: 15,
   }
 
   it('description 当 desc 用：tool_call、流式、历史回放三条路都认；desc 优先', () => {
     const call = feed({ type: 'tool_call', id: 't1', name: 'bash', input: glmInput })
-    expect(toolOf(call).desc).toBe('定位 writeChunk 所在测试文件')
+    expect(toolOf(call).desc).toBe('定位 parseChunk 所在测试文件')
     const both = feed({
       type: 'tool_call',
       id: 't1',
@@ -1006,11 +1006,11 @@ describe('bash 入参 desc → 工具条标题位（2026-09-28）', () => {
       {
         type: 'tool_input_delta',
         id: 't1',
-        partial: '{"command": "grep -rn \\"writeChunk\\" x", "description": "定位 writeChunk',
+        partial: '{"command": "grep -rn \\"parseChunk\\" x", "description": "定位 parseChunk',
       },
       { type: 'tool_input_delta', id: 't1', partial: ' 所在测试文件", "timeout' },
     )
-    expect(toolOf(streamed).desc).toBe('定位 writeChunk 所在测试文件')
+    expect(toolOf(streamed).desc).toBe('定位 parseChunk 所在测试文件')
 
     const items = hydrateItems([
       {
@@ -1019,7 +1019,7 @@ describe('bash 入参 desc → 工具条标题位（2026-09-28）', () => {
       },
     ])
     expect(items.find((i) => i.kind === 'tool')).toMatchObject({
-      desc: '定位 writeChunk 所在测试文件',
+      desc: '定位 parseChunk 所在测试文件',
     })
   })
 

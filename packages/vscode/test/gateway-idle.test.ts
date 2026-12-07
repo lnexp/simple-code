@@ -1,8 +1,8 @@
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
 import { syncLogRunTo } from '@simple-code/core'
+import { describe, expect, it } from 'vitest'
 import { createIdleWatch } from '../src/gateway-core.ts'
 
 /** 网关空闲退出（§5.3）：按连接数判，不是按消息流量（2026-11-17 两个网关
@@ -42,7 +42,10 @@ describe('网关空闲退出（createIdleWatch）', () => {
     await new Promise((r) => setTimeout(r, 600)) // idleMs + 起始判定两跳
     watch.dispose()
     expect(idleExitAt).toBeGreaterThan(0)
-    const written = readFileSync(join(dir, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8')
+    const written = readFileSync(
+      join(dir, 'logs', `${new Date().toISOString().slice(0, 10)}.jsonl`),
+      'utf8',
+    )
     const lines = written.split('\n').filter((l) => l.trim() !== '')
     const names = lines.map((l) => JSON.parse(l).ev)
     expect(names).toContain('gateway_idle_exit')

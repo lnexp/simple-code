@@ -8,7 +8,7 @@ import {
   readGatewayConfig,
   readGatewayRunning,
 } from './gateway-control.ts'
-import { type FromGateway, parseFromGateway } from './gateway-protocol.ts'
+import { type FromGateway, parseFromGateway, type XtaskOrigin } from './gateway-protocol.ts'
 import type { ChatPanel } from './panel.ts'
 import { startLineClient } from './robot-client.ts'
 import { createRobotFeed } from './robot-feed.ts'
@@ -60,6 +60,9 @@ export async function startGateway(
     }),
     parse: parseFromGateway,
     evName: { connect: 'gateway_connect', disconnect: 'gateway_disconnect' },
+    // 窗口与网关连上（含断线重连）：补发跨项目任务未送达的回执
+    // （M2 §3.3：ack 没到的 manifest.callback 还 pending）
+    onConnect: () => panel.resendXResults(),
     log: (ev) => logRun(ev),
     onMessage: (msg, reply) => {
       if (msg.type === 'allow') {
@@ -79,6 +82,28 @@ export async function startGateway(
           ok: error === null,
           ...(error === null ? {} : { reason: error }),
         })
+      } else if (msg.type === 'dispatch') {
+        // M2 跨项目派发：转成 task-bridge 同一条路（panel.dispatchFromAgent →
+        // root 所在目录的 bridge），owner=''（回执走 origin 分流，不落本地信箱）
+        void panel
+          .dispatchFromAgent({
+            root: msg.folder,
+            brief: msg.brief,
+            owner: '',
+            ...(msg.model !== undefined ? { model: msg.model } : {}),
+            origin: msg.origin.folder,
+          })
+          .then((r) => {
+            logRun({ ev: 'gateway_dispatch', folder: msg.folder, ok: r.ok })
+            reply({
+              type: 'ack',
+              ref: msg.ref,
+              ok: r.ok,
+              ...(r.ok ? { name: r.name } : { reason: r.error }),
+            })
+          })
+      } else if (msg.type === 'xtask-ack') {
+        xAcks.get(msg.ref)?.(msg.ok)
       } else {
         const ok = panel.gatewayStop(msg.folder, msg.owner)
         logRun({ ev: 'gateway_stop', folder: msg.folder, owner: msg.owner, ok })
@@ -86,6 +111,44 @@ export async function startGateway(
       }
     },
   })
+
+  // ── 跨项目回执上行（M2 §3.3）：tasks 侧经 panel 注入的 postXResult ──
+  // 串行链：startLineClient.send 只留最新一份（status 的语义），并行发两条
+  // result 会互相覆盖——排队逐条等 ack（10s 超时=网关没收到，交还 tasks 重试）
+  let xSeq = 0
+  const xAcks = new Map<number, (ok: boolean) => void>()
+  let xChain: Promise<unknown> = Promise.resolve()
+  const postXResult = (x: {
+    folder: string
+    origin: XtaskOrigin
+    task: string
+    status: string
+    reply: string
+  }): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      const ref = ++xSeq
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          xAcks.delete(ref)
+          resolve(false)
+        }, 10_000)
+        xAcks.set(ref, (ok) => {
+          clearTimeout(timer)
+          xAcks.delete(ref)
+          resolve(ok)
+        })
+        client.send({ type: 'xtask-result', ref, ...x })
+      })
+    }
+    const p = xChain.then(run, run)
+    xChain = p.then(
+      () => undefined,
+      () => undefined,
+    )
+    return p
+  }
+
+  panel.setXtaskPost(postXResult)
 
   const refresh = (): void => {
     const showing = panel.robotShowing()

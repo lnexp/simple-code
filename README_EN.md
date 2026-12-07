@@ -223,6 +223,12 @@ Approval cards from background folders do not pop up in the current view; the ta
 
 MCP servers are configured in `~/.simple-code/mcp.json` (user-level only — a cloned repository cannot smuggle in executable commands through config); the agent calls them in bash via `$SIMPLE_CODE_MCP`. Write `${VAR}` in a remote server's `headers`; it is expanded only inside the host process, so the secret never enters the agent's bash environment.
 
+## Migrating from another agent
+
+Tell SC "migrate my Cursor / Claude Code setup": it merges project rules (`CLAUDE.md`, `.cursorrules`, `.cursor/rules`) into `AGENTS.md`, copies skills into `~/.simple-code/skills`, and rewrites MCP config into `~/.simple-code/mcp.json` — listing what it found for you to confirm before writing anything. Codex and OpenCode already use `AGENTS.md` for project rules, so those work as-is.
+
+Old chat history can be exported to markdown with `scripts/import-external.mjs` from this repository (run `pnpm install` in this repository first, then run the script in the target project root; it exports only that directory's sessions, text only), after which the agent reads it with grep.
+
 ## Development
 
 ```bash

@@ -17,6 +17,9 @@ export type TaskDispatchRequest = {
   brief: string
   root: string
   owner: string
+  /** 跨项目派发（M2）：来源目录（个人助手）。带它的任务不回调本目录、
+   *  改经网关回执——只有网关 dispatch 这一个入口会传，本地派发不带 */
+  origin?: string
   model?: string
   /** --lean（2026-11-03）：精简上下文——只保常驻+floor+live，压缩=硬切 */
   lean?: boolean
@@ -25,6 +28,39 @@ export type TaskDispatchRequest = {
   goal?: true
 }
 export type TaskDispatchResponse = { ok: true; name: string } | { ok: false; error: string }
+
+/** 跨项目派发（personal-assistant-m2.md §3.1）：CLI 直连网关 sock 的请求。
+ *  与 dispatch 走的不是一条路（不经本窗口任务桥），但类型放这里——
+ *  bin（cli 包）与网关（vscode 包）两端共用一份，防漂移。root = 派它的
+ *  会话所在目录（网关按它校验来源 = 助手目录） */
+export type CliXRequest =
+  | { type: 'cli-dispatch'; root: string; folder: string; brief: string; model?: string }
+  | { type: 'cli-list'; root: string }
+
+/** --all 的一行：目录 · 任务名 · 状态 · 起始时间 · 最近一句（网关汇总各窗口） */
+export type CliXRow = {
+  folder: string
+  task: string
+  owner: string
+  /** 中文状态（运行中/等待审批/空闲/完成/出错） */
+  state: string
+  /** ISO；null = 从没跑过 */
+  since: string | null
+  lastLine: string
+}
+export type CliXReply = { ok: true; name?: string; rows?: CliXRow[] } | { ok: false; error: string }
+
+/** 跨项目回执的上行载荷（M2，tasks → bridge → panel → gateway.ts → 网关；
+ *  线上形态见 vscode 侧 gateway-protocol 的 XtaskResult，多 type/ref 两字段） */
+export type XtaskResultUp = {
+  /** 目标目录（任务所在） */
+  folder: string
+  /** 助手目录与回执去向（owner='' = 助手主任务） */
+  origin: { folder: string; owner: string }
+  task: string
+  status: string
+  reply: string
+}
 
 /** 派 goal 任务的父任务纪律（goal-mode.md）：CLI --goal 首调返回全文（先读
  *  后派——任务书质量在派单那一刻就定了）。放这里的理由同文件头：bin 深

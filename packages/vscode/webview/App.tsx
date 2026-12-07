@@ -53,6 +53,9 @@ import { renderMarkdown, splitOpenFence } from './markdown.ts'
 import { MemoryPanel } from './memory-panel.tsx'
 import { Menu } from './menu.tsx'
 import { findPathTokens } from './pathlink.ts'
+import { composeWithReviews, type ReviewEntry } from './review.ts'
+import { ReviewChips } from './review-chips.tsx'
+import { ReviewLayer, type ReviewTool } from './review-ui.tsx'
 import { SettingsPage } from './settings.tsx'
 import type { RobotState } from './settings-shared.tsx'
 import { groupTurns } from './steps.ts'
@@ -148,6 +151,12 @@ export function App() {
   /** 挂起中的审批（approval_request 到、approval_closed 消）多问并发时
    * 会有多条——每条一个 id，答复按钮各自对应 */
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  /** 回复批阅（docs/proposals/review-selection.md）：Log 里选区表态进来，
+   *  Composer 显示/发送/清空。与附件同生命周期：不持久化、切任务不清 */
+  const [reviews, setReviews] = useState<ReviewEntry[]>([])
+  /** 批阅工具条/回复框。null = 关——关闭走条件渲染，不用 hidden 属性
+   *  （2026-12-04 原型 [hidden] 被 display:flex 压住关不掉的事故） */
+  const [reviewTool, setReviewTool] = useState<ReviewTool | null>(null)
   /** 设置页（2026-11-17）：齿轮开/关。缺配置时的首开表单不算「开」——
    *  它是面板的主内容，不是从齿轮进来的页面 */
   const [settingsPage, setSettingsPage] = useState(false)
@@ -1012,6 +1021,21 @@ export function App() {
           }}
           onCancelBranchDraft={() => setBranchDraft(false)}
           onSend={send}
+          reviews={reviews}
+          onReviewRemove={(i) => setReviews((rs) => rs.filter((_, j) => j !== i))}
+          onReviewOpen={(i, chip) => {
+            const r = reviews[i]
+            if (r === undefined) return
+            setReviewTool({
+              kind: r.verdict === 'say' ? 'reply' : 'bar',
+              quote: r.quote,
+              ...(r.range !== undefined ? { range: r.range } : {}),
+              editIndex: i,
+              draft: r.reply ?? '',
+              anchor: chip,
+            })
+          }}
+          onReviewsClear={() => setReviews([])}
           onQueue={(text, images) =>
             // 不落本地气泡：宿主发出时补推基线，它才上屏（turn-queue-bar.tsx）
             post({
@@ -1084,7 +1108,9 @@ export function App() {
             })
           }}
           // 拉段开关只在任务视图显示（主任务恒开）；乐观更新 + 宿主快照同值
-          pullSegments={branch === null ? null : (tasks.find((x) => x.name === branch)?.pullSegments ?? false)}
+          pullSegments={
+            branch === null ? null : (tasks.find((x) => x.name === branch)?.pullSegments ?? false)
+          }
           onTogglePull={(value) => {
             if (branch === null) return
             setTasks((ts) => ts.map((t) => (t.name === branch ? { ...t, pullSegments: value } : t)))
@@ -1113,6 +1139,33 @@ export function App() {
             post({ type: 'task_open', task: '反思' })
           }}
           onClose={() => setMemOpen(false)}
+        />
+      )}
+      {!showSettings && (
+        <ReviewLayer
+          tool={reviewTool}
+          reviews={reviews}
+          onTool={setReviewTool}
+          onCommit={(verdict, reply) => {
+            const t = reviewTool
+            if (t === null) return
+            const entry: ReviewEntry = {
+              quote: t.quote,
+              verdict,
+              ...(reply !== '' ? { reply } : {}),
+              ...(t.range !== undefined ? { range: t.range } : {}),
+            }
+            setReviews((rs) =>
+              t.editIndex === undefined
+                ? [...rs, entry]
+                : rs.map((r, j) => (j === t.editIndex ? entry : r)),
+            )
+            setReviewTool(null)
+          }}
+          onRemove={(i) => {
+            setReviews((rs) => rs.filter((_, j) => j !== i))
+            setReviewTool(null)
+          }}
         />
       )}
       {!showSettings && zoom !== null && (
@@ -1596,6 +1649,10 @@ function Composer({
   onNewBranch,
   onCancelBranchDraft,
   onSend,
+  reviews,
+  onReviewRemove,
+  onReviewOpen,
+  onReviewsClear,
   onQueue,
   onStop,
   onNotice,
@@ -1626,6 +1683,11 @@ function Composer({
   onNewBranch: (name: string, text: string, images: ImageRef[]) => void
   onCancelBranchDraft: () => void
   onSend: (text: string, images: ImageRef[]) => void
+  /** 回复批阅（review-selection.md）：显示/发送/清空在 Composer，状态在 App */
+  reviews: readonly ReviewEntry[]
+  onReviewRemove: (index: number) => void
+  onReviewOpen: (index: number, chip: HTMLElement) => void
+  onReviewsClear: () => void
   /** Ctrl+Enter：排队，目标这一轮正常结束后再发（docs/proposals/queued-sends.md） */
   onQueue: (text: string, images: ImageRef[]) => void
   onStop: () => void
@@ -1729,7 +1791,8 @@ function Composer({
         // 非标准扩展属性 path = 真实磁盘路径（2026-09-08 拍板「Finder 拖
         // 没有路径」时不知道这一点）。产物仍是路径（不读内容、图片不
         // 内联），对齐路径哲学；path 缺失才兜底提示
-        const paths = osFileDragPaths(dt?.files ?? [])
+        // DOM 类型的 File 没有 path（Electron 扩展属性），类型上补一下
+        const paths = osFileDragPaths((dt?.files ?? []) as ArrayLike<File & { path?: string }>)
         if (paths.length === 0) {
           onNotice('这个拖入来源拿不到文件路径：请从访达（Finder）拖文件，或粘贴路径文本')
           return
@@ -1753,16 +1816,25 @@ function Composer({
   /** 单图上限。没有的话一张 40MB 截图既撑请求体也撑 store，三端都遭殃 */
   const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
+  /** 有东西可发：正文/图片/附件/批阅任一非空。submit 拦截与发送按钮
+   *  disabled 共用同一判断——两处分叉时出现过「回车能发、按钮灰的」
+   *  （12-04 17:55 真机） */
+  const submittable =
+    text.trim() !== '' || images.length > 0 || attached.length > 0 || reviews.length > 0
+
   const submit = (queue = false) => {
     const trimmed = text.trim()
     // running 不拦：插话进 core 的任务队列，当前命令跑完、下一次请求
     // 模型前插进去（send running 时 tasks.push 入队）。用户气泡本地
     // append，Enter 立刻可见，不用等回显
-    if (trimmed === '' && images.length === 0 && attached.length === 0) return
+    // 正文可空：只有批阅也能发（方案 §1.7）
+    if (!submittable) return
     setText('')
     setImages([])
-    const payload = composeWithAttachments(trimmed, attached)
+    // 附件最前 → 批阅块 → 正文（§2：批阅块作为 composeWithAttachments 的 text）
+    const payload = composeWithAttachments(composeWithReviews(trimmed, reviews), attached)
     setAttached([])
+    onReviewsClear()
     // 新任务状态：这条就是新任务的第一条消息，不进当前流。名字取用户打的字
     // （附件拼在 payload 前面，不能拿它取首行）。Ctrl+Enter 同 Enter——新任务
     // 空闲，排队也是立刻发
@@ -1841,6 +1913,9 @@ function Composer({
             </div>
           ))}
         </div>
+      )}
+      {reviews.length > 0 && (
+        <ReviewChips reviews={reviews} onOpen={onReviewOpen} onRemove={onReviewRemove} />
       )}
       <textarea
         value={text}
@@ -2013,7 +2088,7 @@ function Composer({
               type="button"
               className="send-btn"
               onClick={() => submit()}
-              disabled={text.trim() === ''}
+              disabled={!submittable}
               title={branchDraft ? '开任务（Enter）' : '发送（Enter）'}
               aria-label={branchDraft ? '开任务' : '发送'}
             >

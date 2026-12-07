@@ -67,6 +67,7 @@ const state: ToWebview = {
   attendance: 'attended',
   imagesEnabled: false,
   contextWindow: 0,
+  summaryInContext: true,
 }
 
 describe('进程条：原命令不在行内，悬停看', () => {
@@ -112,6 +113,8 @@ describe('任务条', () => {
           effort: null,
           effortOverridden: false,
           contextWindow: 0,
+          summaryInContext: true,
+          pullSegments: false,
           attendance: 'attended',
           presets: [],
           imagesEnabled: false,
