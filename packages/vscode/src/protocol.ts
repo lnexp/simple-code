@@ -9,6 +9,7 @@ import type {
   ModelRef,
   SettingsEdit,
   SettingsView,
+  TurnUsage,
 } from '@simple-code/core'
 // 只取类型（import type，编译后消失）：ChatItem 定义在 webview 侧的事件层，
 // 但 hydrate/historyPage 的载荷就是它。复制一份类型的话，改一边忘另一边
@@ -202,6 +203,10 @@ export type ToHost =
   /** 设置页「桌面机器人」分区未装时的安装按钮：走 installRobot 同款
    *  installExtension。完成后回 robot_state */
   | { type: 'robot_install' }
+  /** 设置页「个人助手」分区的「加载我的群」（12-07）：宿主跑 lark-cli
+   *  chat-list（user 身份、群类型、全量分页）给白名单勾选。响应是
+   *  gateway_chats_result（失败也回——按钮不能停在「加载中」） */
+  | { type: 'gateway_chats' }
 
 export type ToWebview =
   /** core 的事件**原样透传**，不在宿主侧翻译。翻译是 webview 的事 */
@@ -252,7 +257,12 @@ export type ToWebview =
        * 页脚；宿主的账从 send 记到 finally，不受重开影响——收口后用它把
        * 末条 assistant 的页脚覆盖成权威值
        */
-      footer?: { model: string | null; finishedAt: number; elapsedMs: number }
+      footer?: {
+        model: string | null
+        finishedAt: number
+        elapsedMs: number
+        usage?: TurnUsage | null
+      }
       folder: string
       current: ModelRef | null
       models: ModelRef[]
@@ -288,6 +298,12 @@ export type ToWebview =
        * （建之前 contextTokens 也是 0，那时按钮本来就不渲染）
        */
       contextWindow: number
+      /** 底栏「缓存 N 分」倒计时（12-11 冻结例外）：当前模型的
+       *  cacheTtlMs。可选字段：老夹具不带 = 不渲染倒计时 */
+      cacheTtlMs?: number
+      /** 上次模型响应结束（core markResponded）。null = 本会话从没
+       *  响应过，倒计时整个不显示 */
+      lastResponseAt?: number | null
       /** 新任务状态的控件初值。session 建好后才有（配置惰性加载） */
       taskDraft?: TaskDraftDefaults
     }
@@ -312,6 +328,12 @@ export type ToWebview =
       lastTiming?: ChatView['lastTiming']
       /** 排队中、core 还没投进历史的插话（ChatView.queued）；不带 = 没有 */
       queued?: ChatView['queued']
+      /** 缓存倒计时的起点恢复（session.lastResponseAt 现读）。
+       *  不带 = null，不显示 */
+      cacheAnchorAt?: number
+      /** 当前 step 的 items 起点（ChatView.stepStart，宿主镜像重放算好的）。
+       *  不带 = items.length（整段基线视为已结束的步骤） */
+      stepStart?: number
     }
   /**
    * fetchHistory 的响应：更早的一页（正序，prepend 即可）。`next` 是下一页
@@ -350,6 +372,8 @@ export type ToWebview =
    *  后再推）。mac=false（SC 主插件判不了机器人）整个分区不显示；mac=true
    *  且 installed=false 显示安装按钮而不是开关 */
   | { type: 'robot_state'; mac: boolean; installed: boolean; on: boolean }
+  /** gateway_chats 的结果。error 非空 = 失败（给排查文案），chats 为空 */
+  | { type: 'gateway_chats_result'; chats: { id: string; name: string }[]; error: string | null }
   /**
    * 上下文分区快照（regions.jsonl 尾行 + 窗口/输出预留拼成）。null =
    * 还没有任何记录（新装/从未跑过一轮）
@@ -396,6 +420,10 @@ export type ToWebview =
       lastTiming?: ChatView['lastTiming']
       /** 同 hydrate */
       queued?: ChatView['queued']
+      /** 同 hydrate：缓存倒计时起点的恢复 */
+      cacheAnchorAt?: number
+      /** 同 hydrate：当前 step 的 items 起点 */
+      stepStart?: number
     }
 
 /** 任务的卡片状态（task-v3）。任务是**可交互的平行对话流**（2026-09-22
@@ -422,6 +450,9 @@ export type TaskState = {
    *  主干能收图、分支不能时分支里贴的图会被 core 拒 */
   imagesEnabled: boolean
   contextWindow: number
+  /** 分支模型的 cacheTtlMs（倒计时跟分支走）。可选：没建 session 的任务
+   *  和老夹具不带 = 不渲染 */
+  cacheTtlMs?: number
   /** 分支自己的审批开关（内存态，对齐主干） */
   attendance: Attendance
   /** 历史摘要开关（folder 级，主任务与分支同值——见 protocol 上面那条） */
@@ -461,6 +492,15 @@ export type RegionsInfo = {
   maxTokens: number
   budget: number
   overhead: number
+  /** overhead 的拆分明细（regions.jsonl 2026-12-15 起写入）；老行缺字段时
+   *  桥接当 0。三者都含在 overhead 里，面板只拿来做悬浮明细，不进
+   *  estimateOf/usedOf 的区求和（否则双算） */
+  userAgents: number
+  projectAgents: number
+  tools: number
+  /** 动态记忆索引段（system 末尾，regions.jsonl 2026-12-12 起写入）；
+   *  老行没有该字段时桥接当 0——历史行 + 新面板的过渡期口径 */
+  dynIndex: number
   cold: number
   warm: number
   hot: number
@@ -490,3 +530,6 @@ export type GatewayCheck = {
   /** 不可用时的原因（spawn 报错 / 超时 / 退出码非 0 的 stderr 尾巴） */
   error?: string
 }
+
+/** 「个人助手」分区加载群列表（gateway_chats 的响应 / bridge dep 的返回） */
+export type GatewayChats = { chats: { id: string; name: string }[]; error: string | null }

@@ -1,7 +1,6 @@
 import type { Message, Part, Request } from '../llm/types.ts'
-import type { LiveMessage, Summary } from './assemble.ts'
+import { foldPaths, type LiveMessage, type Summary, type SummaryLite } from './assemble.ts'
 import { INDEX_LINE_MAX_CHARS } from './index-cap.ts'
-import { estimateMessageTokens } from './tokens.ts'
 
 /**
  * L0 摘要：把一个 turn 压成一两句「想做什么 + 工具返回了什么」（design.md §9.6）。
@@ -263,9 +262,25 @@ export function cleanSummaryText(raw: string): string {
  * 一个可合并的组：连续、都已生效的一批摘要。通常同层；同层凑不满时是跨层
  * 兜底组（方案 D），`level` = 成员最高层，新节点 = level + 1
  */
-type MergeGroup = {
+export type MergeGroup<T extends SummaryLite = Summary> = {
   level: number
-  members: Summary[]
+  members: T[]
+}
+
+/** 选组/停车时的分层与保护区过滤；缺省不限制（历史行为） */
+export type PickOptions = {
+  /** 保护行（热区 + 温区保底 L0）：不参与合并，也不申请停车 */
+  protectIds?: ReadonlySet<number>
+  minLevel?: number
+  maxLevel?: number
+}
+
+function eligibleMembers<T extends SummaryLite>(summaries: T[], opts: PickOptions): T[] {
+  const minLevel = opts.minLevel ?? 0
+  const maxLevel = opts.maxLevel ?? Infinity
+  return indexMembers(summaries).filter(
+    (s) => s.level >= minLevel && s.level <= maxLevel && !(opts.protectIds?.has(s.id) ?? false),
+  )
 }
 
 /**
@@ -278,8 +293,8 @@ type MergeGroup = {
  * `inContext` 的话，L2 永远要等「L1 生效 + 再攒 mergeFactor 条」两轮空闲，
  * 级联就名存实亡了
  */
-function representsContext(summaries: Summary[]): Set<number> {
-  const childrenOf = new Map<number, Summary[]>()
+function representsContext(summaries: SummaryLite[]): Set<number> {
+  const childrenOf = new Map<number, SummaryLite[]>()
   for (const s of summaries) {
     if (s.supersededBy !== null) {
       const bucket = childrenOf.get(s.supersededBy)
@@ -290,7 +305,7 @@ function representsContext(summaries: Summary[]): Set<number> {
   const rep = new Set<number>()
   // 传行不传 id：原来按 id 在整个数组里 find，每个 step 存盘后都跑
   // （kickSummary → mergeWhileDue），真库 4554 行每次 35–105ms 占主线程（2026-10-31）
-  const mark = (node: Summary): boolean => {
+  const mark = (node: SummaryLite): boolean => {
     if (rep.has(node.id)) return true
     if (node.inContext) {
       rep.add(node.id)
@@ -318,9 +333,92 @@ function representsContext(summaries: Summary[]): Set<number> {
  *
  * `supersededBy !== null` 的行按「已经走了」算，正是这个口径。
  */
-export function indexMembers(summaries: Summary[]): Summary[] {
+export function indexMembers<T extends SummaryLite>(summaries: T[]): T[] {
   const rep = representsContext(summaries)
-  return summaries.filter((s) => rep.has(s.id) && s.status === 'ready' && s.supersededBy === null)
+  return summaries.filter(
+    (s) => rep.has(s.id) && s.status === 'ready' && s.supersededBy === null && s.parked !== true,
+  )
+}
+
+/**
+ * summaries 可见行的**值指纹**（无活预检用，session.ts 的 mergeIdle）：
+ * 一串整数统计量，行集或任何聚合列的值变了它就变。store.ts 的
+ * `sqlFingerprint` 是同一公式的 SQL 版（查库现算、能察觉别的连接写库），
+ * 两边公式必须逐项一致——一致性有测试锁定，改这里要同步改那里。
+ *
+ * 为什么不含 text/head/name 等文本列的长度：库里改 text 的路径只有
+ * INSERT 新行（SUM(id)/COUNT 变）和 finishSummary（status 同步
+ * pending/generating→ready），不存在「只改 text」的 UPDATE——text 的
+ * 变化必然被别的项覆盖。去掉它们让指纹查询完全不碰 text 值（大库上
+ * 3.4ms vs 6.6ms，12-11 实测）。
+ *
+ * in_context 系用 id 加权和而非 SUM(in_context)：一开一关（两条行
+ * 互换状态）总数不变，加权和必变——这是任务书点名要防的形态。
+ *
+ * archive_path 也不在指纹里，但它会进 size（assemble.ts 的 renderSummary
+ * 渲染「详情：<路径>」）——只改它就是「size 变了、指纹不动」的形态。目前
+ * 唯一这么写的是 openStore 的一次性迁移 rewriteLegacyArchivePaths
+ * （store.ts），它发生在任何预检记录之前，所以不会出问题；将来新增只改
+ * archive_path 或 head 的写，必须同步进指纹（两版公式逐项一致）。
+ */
+export function fingerprintOfSummaries(rows: SummaryLite[]): string {
+  let n = 0
+  let sid = 0
+  let sid2 = 0
+  let slvl = 0
+  let slvlId = 0
+  let scf = 0
+  let sct = 0
+  let sic = 0
+  let sic2 = 0
+  let srdy = 0
+  let spend = 0
+  let sgen = 0
+  let ssup = 0
+  let ssupId = 0
+  let spark = 0
+  let sparkId = 0
+  for (const s of rows) {
+    n++
+    sid += s.id
+    sid2 += s.id * s.id
+    slvl += s.level
+    slvlId += s.level * s.id
+    scf += s.coversFrom
+    sct += s.coversTo
+    const ic = s.inContext ? 1 : 0
+    sic += s.id * ic
+    sic2 += s.id * s.id * ic
+    if (s.status === 'ready') srdy += s.id
+    else if (s.status === 'pending') spend += s.id
+    else if (s.status === 'generating') sgen += s.id
+    if (s.supersededBy !== null) {
+      ssup += s.supersededBy
+      ssupId += s.id
+    }
+    if (s.parked === true) {
+      spark += s.id
+      sparkId += s.id * s.id
+    }
+  }
+  return [
+    n,
+    sid,
+    sid2,
+    slvl,
+    slvlId,
+    scf,
+    sct,
+    sic,
+    sic2,
+    srdy,
+    spend,
+    sgen,
+    ssup,
+    ssupId,
+    spark,
+    sparkId,
+  ].join('\u0000')
 }
 
 /**
@@ -349,12 +447,13 @@ export function indexMembers(summaries: Summary[]): Summary[] {
  *
  * 返回 null = 没有可合并的。
  */
-export function pickMergeGroup(
-  summaries: Summary[],
+export function pickMergeGroup<T extends SummaryLite>(
+  summaries: T[],
   mergeFactor: number,
   gapHasContent?: (from: number, to: number) => boolean,
-): MergeGroup | null {
-  const eligible = indexMembers(summaries)
+  opts: PickOptions = {},
+): MergeGroup<T> | null {
+  const eligible = eligibleMembers(summaries, opts)
   const levels = [...new Set(eligible.map((s) => s.level))].sort((a, b) => a - b)
 
   // 第一轮：同层连续 ≥ mergeFactor（金字塔的正常形态，从最低层、最老的开始）
@@ -400,7 +499,7 @@ export function pickMergeGroup(
 }
 
 /** 被夹住的节点：时间轴（coversFrom 升序）上更新的一侧有比它层级更高的 */
-function strandedIds(timeline: Summary[]): Set<number> {
+function strandedIds(timeline: SummaryLite[]): Set<number> {
   const out = new Set<number>()
   let maxAfter = -1
   for (let i = timeline.length - 1; i >= 0; i--) {
@@ -413,6 +512,146 @@ function strandedIds(timeline: Summary[]): Set<number> {
 }
 
 /**
+ * 碎片兜底第一层：索引超配额、正常选组返回 null 时，把**被缝切碎的连续段**
+ * 整段合掉（段长 2..mergeFactor-1）。
+ *
+ * 只处理真正的碎片：`runs` 切出多段（中间有内容缝/别主 step）才进入兜底；
+ * 只有一个连续段时那是正常攒组（还没攒够 mergeFactor），提前合会破坏
+ * 「攒够才合」的缓存语义，也改变 `no_group` 的既有含义。
+ *
+ * 每段整段成组（不是只取前 factor 条——段本来就不足 factor 条），level =
+ * 成员最高层，调用方仍按正常合并加 1。跨缝保险完全复用 `runs`/`chainable`，
+ * 有内容痕迹的缝一步都不跨。
+ */
+export function pickFragmentGroup<T extends SummaryLite>(
+  summaries: T[],
+  mergeFactor: number,
+  gapHasContent?: (from: number, to: number) => boolean,
+  opts: PickOptions = {},
+): MergeGroup<T> | null {
+  const eligible = eligibleMembers(summaries, opts)
+  const timeline = [...eligible].sort((a, b) => a.coversFrom - b.coversFrom)
+  const parts = [...runs(summaries, timeline, gapHasContent)]
+  if (parts.length <= 1) return null
+  // 完整时间轴上的「被夹住」节点：跨层短段必须含它才合并。否则像
+  // [L6, 新 L1] 这种从老到新层级只降不升的段只是正常金字塔在攒，提前吞掉
+  // 会让旧链一路 L6→L7→…→L10 滚雪球（12-22 真机一次 budget 压缩后 3 秒
+  // 连合 5 次，把同一段反复和新的 L1 并成 2 成员链）
+  const stuck = strandedIds(
+    [...indexMembers(summaries)].sort((a, b) => a.coversFrom - b.coversFrom),
+  )
+  for (const run of parts) {
+    if (run.length >= 2 && run.length < mergeFactor) {
+      const crossLayer = new Set(run.map((s) => s.level)).size > 1
+      if (crossLayer && !run.some((s) => stuck.has(s.id))) continue
+      return { level: Math.max(...run.map((s) => s.level)), members: run }
+    }
+  }
+  return null
+}
+
+/**
+ * 碎片兜底（按层切段，2026-12-16）：超配额时 `pickMergeGroup` 和
+ * `pickFragmentGroup` 都选不出组之后的下一手——同一层内被层间交错切成
+ * 2..mergeFactor-1 条的可链段，整段合并。
+ *
+ * 为什么混层碎片组不够：`pickFragmentGroup` 看的是各层混在一起的时间轴。
+ * 层间交错（L0 L0 L2 L0 L0 …）时整条时间轴是一段 ≥ mergeFactor 的长段，
+ * 不算「碎片」；可单看每一层又都拼不到 mergeFactor 条。真机 12-16：
+ * 某真库 trunk 索引 18334/6878 停 no_group，五路选组全空（L0 段
+ * [7,6,5,6,3,2,9,8,6]，混层段 [46,15,1]）。
+ *
+ * 只吃每层自己的段（2..mergeFactor-1），不跨层、不跨缝（`runs` 的
+ * `chainable` 保险照旧）、不吃保护区；段整段成组，level = 该层。
+ */
+export function pickLayerFragmentGroup<T extends SummaryLite>(
+  summaries: T[],
+  mergeFactor: number,
+  gapHasContent?: (from: number, to: number) => boolean,
+  opts: PickOptions = {},
+): MergeGroup<T> | null {
+  const eligible = eligibleMembers(summaries, opts)
+  const levels = [...new Set(eligible.map((s) => s.level))].sort((a, b) => a - b)
+  for (const level of levels) {
+    const layer = eligible
+      .filter((s) => s.level === level)
+      .sort((a, b) => a.coversFrom - b.coversFrom)
+    for (const run of runs(summaries, layer, gapHasContent)) {
+      if (run.length >= 2 && run.length < mergeFactor) return { level, members: run }
+    }
+  }
+  return null
+}
+
+/**
+ * 预算内（under_quota）回收被高层冷节点夹在前面的老 L0 碎片（2026-12-18）：
+ * 层间交错会留下 `L36 | L0×7 | L5 | L0×2 | L8` 或 `L39 | L0×1 | L8` 这类
+ * 夹心老 L0——总索引没超配额时，常规 `pickMergeGroup` 要求连续 ≥ 批大小，
+ * 它们永远凑不满、永久挂在温区并随主干被所有新任务继承。
+ *
+ * 只动「时间轴后面有更高层节点（stranded）」且不在保护区内的 L0，末尾正在
+ * 正常攒批的新 L0 后面没有冷节点，不受影响：
+ * 1. 连续 ≥ 2 条的夹心 L0 段先同层收成 L1（每次最多吃 mergeFactor 条）；
+ * 2. 真正孤立的单条夹心 L0，与紧邻的同 owner 老冷节点跨层合并（严守
+ *    chainable，不跨内容缝、不动保护区）。
+ */
+export function pickStrandedL0Group<T extends SummaryLite>(
+  summaries: T[],
+  mergeFactor: number,
+  gapHasContent?: (from: number, to: number) => boolean,
+  opts: PickOptions = {},
+): MergeGroup<T> | null {
+  const timeline = [...indexMembers(summaries)].sort((a, b) => a.coversFrom - b.coversFrom)
+  const stuck = strandedIds(timeline)
+  const strandedL0 = timeline.filter(
+    (s) => s.level === 0 && stuck.has(s.id) && !(opts.protectIds?.has(s.id) ?? false),
+  )
+  if (strandedL0.length === 0) return null
+  for (const run of runs(summaries, strandedL0, gapHasContent)) {
+    if (run.length >= 2) return { level: 0, members: run.slice(0, mergeFactor) }
+  }
+  for (const s of strandedL0) {
+    const idx = timeline.indexOf(s)
+    const canPair = (left: T, right: T): boolean =>
+      (left.owner ?? null) === (right.owner ?? null) &&
+      chainable(summaries, left.coversFrom, left, right, gapHasContent)
+    const prev = idx > 0 ? timeline[idx - 1] : undefined
+    if (prev && prev.level >= 1 && !(opts.protectIds?.has(prev.id) ?? false) && canPair(prev, s)) {
+      return { level: prev.level, members: [prev, s] }
+    }
+    const next = idx + 1 < timeline.length ? timeline[idx + 1] : undefined
+    if (next && next.level >= 1 && !(opts.protectIds?.has(next.id) ?? false) && canPair(s, next)) {
+      return { level: next.level, members: [s, next] }
+    }
+  }
+  return null
+}
+
+/**
+ * 碎片兜底第二层：段内合并后仍超配额、又没有可合的多条段时，选一条
+ * 「孤条」（可链段长度 1）申请停车。最老优先；同样只在真有碎片（多段）时
+ * 才选——单段的正常攒组不偷偷丢历史。
+ */
+export function pickParkCandidate<T extends SummaryLite>(
+  summaries: T[],
+  gapHasContent?: (from: number, to: number) => boolean,
+  opts: PickOptions = {},
+): T | null {
+  // 时间轴按**完整稳态成员**切段（热温保护区也算进去）：保护区是过滤掉谁
+  // 能停车，不是历史连续性上的缝。只按 eligible 切的话，夹在保护区旁边的
+  // 冷节点会被当成孤条停车（2026-12-16 真机：主干把刚合出的两个 L2 停了）
+  const all = indexMembers(summaries)
+  const eligibleIds = new Set(eligibleMembers(summaries, opts).map((s) => s.id))
+  const timeline = [...all].sort((a, b) => a.coversFrom - b.coversFrom)
+  const parts = [...runs(summaries, timeline, gapHasContent)]
+  if (parts.length <= 1) return null
+  for (const run of parts) {
+    if (run.length === 1 && run[0] && eligibleIds.has(run[0].id)) return run[0]
+  }
+  return null
+}
+
+/**
  * 在按 coversFrom 升序的 `seq` 里找第一段「可链」的连续 ≥ mergeFactor 条，
  * 返回它的前 mergeFactor 条。
  *
@@ -420,12 +659,12 @@ function strandedIds(timeline: Summary[]): Set<number> {
  * 吞得越狠，真库里 25 条连续 L0 被一次合成一行。扇出是个常数，不该随
  * 「后台摘要攒了多少还没合」浮动
  */
-function firstRun(
-  summaries: Summary[],
-  seq: Summary[],
+function firstRun<T extends SummaryLite>(
+  summaries: T[],
+  seq: T[],
   mergeFactor: number,
   gapHasContent?: (from: number, to: number) => boolean,
-): Summary[] | null {
+): T[] | null {
   for (const run of runs(summaries, seq, gapHasContent)) {
     if (run.length >= mergeFactor) return run.slice(0, mergeFactor)
   }
@@ -439,12 +678,12 @@ function firstRun(
  * 私有行，混着合会让私有父行顶替对话的成员——对话看不见那个父行，成员被
  * 幽灵顶掉，历史凭空缺一块。对话视角全 owner=null，此约束自然不生效
  */
-function* runs(
-  summaries: Summary[],
-  seq: Summary[],
+function* runs<T extends SummaryLite>(
+  summaries: T[],
+  seq: T[],
   gapHasContent?: (from: number, to: number) => boolean,
-): Generator<Summary[]> {
-  let run: Summary[] = []
+): Generator<T[]> {
+  let run: T[] = []
   for (const summary of seq) {
     const last = run[run.length - 1]
     if (
@@ -464,10 +703,10 @@ function* runs(
 
 /** `last` 与 `next` 之间能否链上。`spanFrom` = 当前合并组首成员的 coversFrom */
 function chainable(
-  summaries: Summary[],
+  summaries: SummaryLite[],
   spanFrom: number,
-  last: Summary,
-  next: Summary,
+  last: SummaryLite,
+  next: SummaryLite,
   gapHasContent?: (from: number, to: number) => boolean,
 ): boolean {
   if (next.coversFrom === last.coversTo + 1) return true
@@ -519,6 +758,9 @@ function chainable(
  * 路径要带上——L1 的职责之一是记住「展开去哪找」（§9.6），不给它路径它就
  * 只能复述 L0 里恰好提到的。**指的是叶子文件**（`summaries/*.md`），跟
  * `renderSummary` 同一个口径：那才是下一档分辨率，raw 归档要再往下一跳。
+ * 路径清单必须 foldPaths 折叠（同 `renderSummary`）：高层节点的
+ * `archivePath` 是全量路径拼接，最长 36 万字符——12-12 实测 94% 的 merge
+ * 未命中输入都在给合并模型喂几千行路径清单（单次最高 301k token）。
  *
  * 标签写 `step` 不是 `turn`：`covers_from/to` 从 B 那次起就是 step id 了
  * （一个大 turn 会切成几段，每段一条摘要）。标错的后果是模型把 step 号当
@@ -527,7 +769,7 @@ function chainable(
 export function renderMergeInput(members: Summary[]): string {
   return members
     .map((s) => {
-      const where = s.archivePath ? `\n详情：${s.archivePath}` : ''
+      const where = s.archivePath ? `\n详情：${foldPaths(s.archivePath)}` : ''
       // 出处跟着进合并输入：成员来源不一时父行不继承 source（recordMerge），
       // 只能靠合出来的文字自己标——MERGE_SYSTEM 要求保留
       const from = s.source ? `\n来源：${s.source}` : ''
@@ -585,37 +827,38 @@ export function buildMergeRequest(
  * 摘要进场判定（compaction-v2 §0.4/§0.5，2026-09-24 拍板）——**只搭压缩点
  * 的车**（前缀不变式：进场改写前缀中段）。
  *
- * 三层从新往旧：保底区（floorStart 起，原文全保真）→ 存根区（保底上方
- * 最多 stubSteps 个 step **且** 最多 stubTokens，先到先停）→ 区外段摘要行进场。
+ * 二级递进（2026-12-12 取消存根缓冲带后）：保底区（floorStart 起，原文
+ * 全保真）→ 保底区外只要 L0 已就绪**立刻进场**。曾经夹在中间的存根缓冲带
+ * （保底上方最多 stubSteps 个 step 且最多 stubTokens，先到先停）被砍掉：
+ * 12-12 实测模型回读被卸原文的频率近 0（近 1500 轮归档），缓冲带多留的
+ * 存根纯属白占窗口。只有摘要还没就绪的段才暂留存根同步兜底，等自己的
+ * L0 出来（uncovered 催 kick）。
  *
  * **判据是位置制，不是水位**：2026-09-12 的水位闸（存根段超 16k 才进场）
  * 在 v2 的节奏下退役——四趟车都卸后每趟只新卸一小段增量，水位几乎永远
- * 不再冲高，判据永远不开、老段摘要进不来（这正是 v2 要治的病）。改从
- * 保底往上**数实际存在的 step**定界：fork 的预留号段缝（号段跳号的空洞）
- * 数不进去——按「段尾之后又过几步」做减法的话，fork 缝会把几步虚报成几万步。
+ * 不再冲高，判据永远不开、老段摘要进不来（这正是 v2 要治的病）。
  *
- * 进场条件：段的 live 消息**全部**在存根区天花板之外（更老）。跨在
- * 天花板上的段不进——半存根半摘要没有意义，等它整段老化出界。
+ * 进场条件：段的 live 消息**全部**在保底线之外（更老）。跨在保底线上的
+ * 段不进——半原文半摘要没有意义，等它整段老化出界。
  * activateSummary 自带段头已卸校验（推进线没到过的段顶了会抢跑吞掉
  * 还在场的原文），这里不重复判。
  *
  * 区外还有 step 没被任何摘要盖住 → kick 催一把（不阻塞本轮，
  * summarizeIdle 自带并发闸）
  */
-export function activateBeyondStubZone(opts: {
+export function activateBeyondFloor(opts: {
   live: LiveMessage[]
   /** 保底区第一条消息的下标（run.ts floorStartIndex 的产出） */
   floorStart: number
-  stubSteps: number
-  stubTokens: number
-  summaries: () => Summary[]
+  summaries: () => SummaryLite[]
   activateSummary: (stepId: number) => boolean
   kick?: () => void
 }): void {
-  const ceiling = stubCeiling(opts.live, opts.floorStart, opts.stubSteps, opts.stubTokens)
   const all = opts.summaries()
-  const ready = all.filter((s) => s.status === 'ready' && !s.inContext && s.supersededBy === null)
-  const liveIn = (s: Summary) =>
+  const ready = all.filter(
+    (s) => s.status === 'ready' && !s.inContext && s.supersededBy === null && s.parked !== true,
+  )
+  const liveIn = (s: SummaryLite) =>
     opts.live
       .map((entry, index) => ({ index, stepId: entry.stepId }))
       .filter((e) => e.stepId >= s.coversFrom && e.stepId <= s.coversTo)
@@ -623,16 +866,16 @@ export function activateBeyondStubZone(opts: {
   // **孤儿段：段内一条 live 都没有、摘要又不在场**（2026-09-28 真库 409 步
   // 空洞）。来源已查实：**关闭任务留下的尾巴**——任务关闭时还是原文的那段，
   // flipTaskLive 把原文全卸、摘要还俗但从没进过场，停在 in_context=0（真库
-  // 两段孤儿 663622-663686、714065-714410 恰是 task-4f6pqq/ws12fr 段尾）。
+  // 两段孤儿 663622-663686、714065-714410 恰是 task-demo4/demo1 段尾）。
   // 下面「段内 live 全在区外」要求 indices 非空，这种段永远满足不了，模型对
-  // 那几小时一无所知、也没有任何线索去 cat。它们比一切 live 都老，与存根区
-  // 位置无关，所以放在 ceiling 判断之前。端到端钉在 task.test.ts「关闭任务
+  // 那几小时一无所知、也没有任何线索去 cat。它们比一切 live 都老，与保底线
+  // 位置无关，所以放在进场判断之前。端到端钉在 task.test.ts「关闭任务
   // 留下的尾巴」。
   //
   // 只防一件事：与在场摘要重叠（重复顶替同一段）。高层优先——同一段有 L1
   // 和未合并的 L0 并存时，先进 L1，L0 随之被判重叠
   const active = all.filter((s) => s.inContext).map((s) => [s.coversFrom, s.coversTo] as const)
-  const overlapsActive = (s: Summary) =>
+  const overlapsActive = (s: SummaryLite) =>
     active.some(([from, to]) => from <= s.coversTo && to >= s.coversFrom)
   const orphans = ready
     .filter((s) => liveIn(s).length === 0)
@@ -643,11 +886,16 @@ export function activateBeyondStubZone(opts: {
       active.push([summary.coversFrom, summary.coversTo])
   }
 
-  if (ceiling === 0) return
   for (const summary of ready) {
-    // 段内 live 消息全在 ceiling 之外（下标更小 = 更老）才进场
+    // 段内 live 消息全在保底线之外（下标更小 = 更老）才进场。
+    // floorStart=0（live 全在保底区）时恒不满足，自然退化，无需特判
     const indices = liveIn(summary)
-    if (indices.length > 0 && indices.every((e) => e.index < ceiling)) {
+    if (indices.length > 0 && indices.every((e) => e.index < opts.floorStart)) {
+      // 与在场摘要重叠的不进：压缩点里 applyPendingMerges 跑完后，后台合并
+      // 可能才写入链根（如 L2 盖住刚进场的 L1），这里不判重叠就会让父子
+      // 同时在 context；下次 openStore 的 repairAppliedChains 会把子行翻出，
+      // 非压缩点前缀断裂。高层的换入留给下一个压缩点走 applyPendingMerges。
+      if (overlapsActive(summary)) continue
       opts.activateSummary(summary.coversFrom)
     }
   }
@@ -656,41 +904,12 @@ export function activateBeyondStubZone(opts: {
   // 按区间判，不把 covers 逐号展开：step 号是稀疏的（每段跳 SEGMENT_WIDTH），
   // 链根区间总和随段数线性涨，展开成 Set 会到千万级（task-trunk 复审实测
   // 15M 号 1.2s/587MB，过 V8 Set 上限约 1677 万直接抛 RangeError）。
-  // live × 链根 都只有几百
-  const roots = opts.summaries().filter((s) => s.supersededBy === null)
+  // live × 链根 都只有几百。复用上面那份 all，不再重读一次 summaries
+  const roots = all.filter((s) => s.supersededBy === null)
   const coveredBy = (id: number): boolean =>
     roots.some((s) => s.coversFrom <= id && id <= s.coversTo)
-  const uncovered = opts.live.some((entry, index) => index < ceiling && !coveredBy(entry.stepId))
+  const uncovered = opts.live.some(
+    (entry, index) => index < opts.floorStart && !coveredBy(entry.stepId),
+  )
   if (uncovered) opts.kick?.()
-}
-
-/**
- * 存根区天花板的下标：live[ceiling..floorStart) 是存根区，比 ceiling 更老
- * 的（下标更小）都在区外。从保底往上（下标递减）数，两个上界先到先停。
- */
-function stubCeiling(
-  live: LiveMessage[],
-  floorStart: number,
-  stubSteps: number,
-  stubTokens: number,
-): number {
-  let steps = 0
-  let tokens = 0
-  let lastStep: number | null = null
-  for (let i = floorStart - 1; i >= 0; i--) {
-    const entry = live[i]
-    if (!entry) continue
-    // 按 step 数，不按 turn（2026-09-28 纠偏：用户 9-24 原话「保底区往上再数
-    // 30 个组 tool call」，并否决 turn——一个 turn 常有 20~50 次工具调用，
-    // 30 turn 永远到不了、实际只剩 16k 界在管）。新的 step：已装满就停在门口
-    if (entry.stepId !== lastStep) {
-      if (steps >= stubSteps) return i + 1
-      steps++
-      lastStep = entry.stepId
-    }
-    tokens += estimateMessageTokens(entry.message.parts)
-    // 这条把区撑到 stubTokens——它自己算区外，先到先停
-    if (tokens >= stubTokens) return i + 1
-  }
-  return 0
 }

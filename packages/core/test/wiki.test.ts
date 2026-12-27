@@ -2,11 +2,10 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildNoteBudget, DEFAULT_NOTE_BUDGET } from '../src/session/note-budget.ts'
-import { loadSelectorCandidates } from '../src/session/selector.ts'
+import { loadSelectorCandidates } from '../src/session/touch-cue.ts'
 import { noteWritePath, readNoteFile, scanNoteFiles } from '../src/tools/note-files.ts'
 import { listTypedNotes, writeTypedNote } from '../src/tools/note-library.ts'
-import { lintWiki, wikiIndexSection, wikiRootsOf } from '../src/tools/wiki.ts'
+import { lintWiki, wikiRootsOf } from '../src/tools/wiki.ts'
 
 const roots: string[] = []
 function workspace() {
@@ -33,13 +32,19 @@ function entry(root: string, name: string, head = 'files: a.ts\nverified: abc123
     `---\nname: ${name}\ntype: wiki\ndescription: ${name} 机制（a.ts）\n${head}---\n\n# ${name}\n\n${body}`,
   )
 }
-const index = (root: string, text: string) => put(root, '.simple-code/notes/wiki/index.md', text)
+/** 词条目录现在住在动态记忆索引的「## wiki 目录」节（2026-12-08 起） */
+const index = (root: string, text: string) =>
+  put(
+    root,
+    '.simple-code/index.md',
+    `# 索引\n\n## wiki 目录\n\n${text.startsWith('-') || text.startsWith('##') ? text : `- ${text}`}\n`,
+  )
 const texts = (root: string) => lintWiki(root, scanNoteFiles(root, 'wiki')).map((p) => p.text)
 
 describe('wiki 类型', () => {
   it('词条在 notes/wiki/；目录页不算词条，名字也不让词条占用；write 缺节拒绝', () => {
     const root = workspace()
-    index(root, '## 审批\n- approval — 审批判定\n')
+    index(root, '- approval — 审批判定\n')
     entry(root, 'approval')
     expect(scanNoteFiles(root).map((f) => `${f.type}:${f.name}`)).toEqual(['wiki:approval'])
     expect(() => noteWritePath(root, 'index', 'wiki')).toThrow('目录页')
@@ -51,22 +56,6 @@ describe('wiki 类型', () => {
     expect(existsSync(join(root, '.simple-code/notes/wiki/fold.md'))).toBe(true)
     expect(listTypedNotes(root, { type: 'wiki' })).toContain('[wiki] fold')
     expect(loadSelectorCandidates(root).map((c) => `${c.kind}:${c.name}`)).toContain('wiki:fold')
-  })
-
-  it('词条不分 note 预算；目录页整页成段、分组降一级；没有目录页不出段', () => {
-    const root = workspace()
-    put(root, '.simple-code/notes/record.md', '---\nname: record\ndescription: 普通记录\n---\n')
-    entry(root, 'approval')
-    index(root, '## 审批\n- approval — 审批判定（approval.ts）\n')
-    const budget = buildNoteBudget(root, DEFAULT_NOTE_BUDGET)
-    expect(budget.selected.map((f) => f.name)).toEqual(['record']) // 前提：普通记录照常入选
-    expect(budget.text).not.toContain('approval')
-    expect(wikiIndexSection(root)).toBe(
-      '## wiki 词条目录（--type wiki；一个机制一条，反思维护，read 时提示是否过时）\n' +
-        '### 审批\n- approval — 审批判定（approval.ts）',
-    )
-    rmSync(join(root, '.simple-code/notes/wiki/index.md'))
-    expect(wikiIndexSection(root)).toBeNull()
   })
 })
 
@@ -80,7 +69,7 @@ describe('wiki 检查', () => {
       `${FOUR}见 [[b]]\n`,
     )
     entry(root, 'b', 'aliases: 审批\nfiles: b.ts\nverified: abc1234\n')
-    index(root, '## 面板\n- a — 翻页\n## 审批\n- [[b]] — 审批\n')
+    index(root, '- a — 翻页\n- [[b]] — 审批\n')
     expect(texts(root)).toEqual([])
   })
 
@@ -93,9 +82,9 @@ describe('wiki 检查', () => {
     const got = texts(root)
     expect(got).toEqual(
       expect.arrayContaining([
-        'index.md 没列 c',
-        'index.md 列了不存在的词条 ghost',
-        'index.md 仍列着已作废的 d',
+        'wiki 目录没列 c',
+        'wiki 目录列了不存在的词条 ghost',
+        'wiki 目录仍列着已作废的 d',
         'a 里的 [[nope]] 指向不存在的词条',
         '别名「翻页」同时出现在 a、c',
         'c 头部缺 files 或 verified，读时无法判断是否过时',
@@ -104,13 +93,13 @@ describe('wiki 检查', () => {
     expect(got).toHaveLength(6)
   })
 
-  it('没有目录页只报一条，不逐个词条刷屏', () => {
+  it('索引没有 wiki 目录节只报一条，不逐个词条刷屏', () => {
     const root = workspace()
     entry(root, 'a')
     entry(root, 'b')
     const got = texts(root)
     expect(got).toHaveLength(1)
-    expect(got[0]).toContain('缺目录页')
+    expect(got[0]).toContain('缺「## wiki 目录」节')
   })
 
   it('补丁路径里只认词条目录，绝对路径归各自的项目根', () => {
@@ -164,6 +153,6 @@ describe('read 词条时的提示', () => {
     const a = readNoteFile(root, 'a')
     expect(a).toContain('无法判断词条是否过时')
     expect(a).not.toContain('没列 b')
-    expect(readNoteFile(root, 'b')).toContain('【index.md 没列 b】')
+    expect(readNoteFile(root, 'b')).toContain('【wiki 目录没列 b】')
   })
 })

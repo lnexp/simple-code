@@ -107,9 +107,10 @@ const stats: MemoryStats = {
   principles: { total: 2, visible: 2, hidden: 0, superseded: 0 },
   goals: { total: 1, visible: 1, hidden: 0, superseded: 0 },
   wikis: { total: 3, visible: 3, hidden: 0, superseded: 0 },
-  events: { total: 125, visible: 30, hidden: 95, superseded: 0 },
   skills: 2,
   summaries: 628,
+  indexTokens: 8100,
+  indexLimit: 12000,
   lastReflect: { date: '2026-10-22', theme: 'recall-review' },
 }
 
@@ -122,8 +123,8 @@ describe('记忆面板接线', () => {
 
     app.send({ type: 'memory_data', stats })
     const html = app.html()
-    // 七项互斥计数，五种 note 类型不再合并或重复叠加。
-    expect(html).toContain('共 245 条') // 69+43+2+1+3+125+2
+    // 六项互斥计数，五种 note 类型不再合并或重复叠加。
+    expect(html).toContain('共 120 条') // 69+43+2+1+3+2
     expect(html).toContain('ctx-stack')
     const rows = [...host!.querySelectorAll('.ctx-row')].map((row) => ({
       label: row.querySelector('.ctx-label')?.textContent,
@@ -131,15 +132,14 @@ describe('记忆面板接线', () => {
       pct: row.querySelector('.ctx-pct')?.textContent,
     }))
     expect(rows).toEqual([
-      { label: 'note', count: '69', pct: '28%' },
-      { label: 'lesson', count: '43', pct: '18%' },
-      { label: 'principle', count: '2', pct: '1%' },
-      { label: 'goal', count: '1', pct: '0%' },
-      { label: 'wiki', count: '3', pct: '1%' },
-      { label: 'event', count: '125', pct: '51%' },
-      { label: 'skill', count: '2', pct: '1%' },
+      { label: 'note', count: '69', pct: '57%' },
+      { label: 'lesson', count: '43', pct: '36%' },
+      { label: 'principle', count: '2', pct: '2%' },
+      { label: 'goal', count: '1', pct: '1%' },
+      { label: 'wiki', count: '3', pct: '3%' },
+      { label: 'skill', count: '2', pct: '2%' },
     ])
-    expect(host!.querySelectorAll('.ctx-stack > span')).toHaveLength(7)
+    expect(host!.querySelectorAll('.ctx-stack > span')).toHaveLength(6)
     expect(html).not.toContain('收起')
     expect(html).toContain('另有 summary 628 份')
     expect(html).toContain('2026-10-22 · recall-review')
@@ -209,5 +209,23 @@ describe('记忆面板接线', () => {
     const html = app.html()
     expect(html).not.toContain('主任务运行中')
     expect(html).toContain('后台执行，报告后挂起待过目')
+  })
+
+  it('索引水位行：未超限/边界/超限三档文案，超限才挂告警类', () => {
+    const app = mount()
+    app.send(state(false))
+    app.clickMem()
+    // 8100/12000 未超限：本地估算口径（未乘校准系数，区别于上下文面板）
+    app.send({ type: 'memory_data', stats })
+    expect(app.html()).toContain('动态索引 8.1k / 12k（68%，本地估算；超 12k 自动反思）')
+    expect(host!.querySelector('.ctx-hint-warn')).toBeNull()
+    // 12000/12000：等于上限不算超限（严格大于，同 reflect-auto 判定）
+    app.send({ type: 'memory_data', stats: { ...stats, indexTokens: 12000 } })
+    expect(app.html()).toContain('动态索引 12k / 12k（100%，本地估算；超 12k 自动反思）')
+    expect(host!.querySelector('.ctx-hint-warn')).toBeNull()
+    // 12400/12000：超限 → 告警类 + 下轮自动反思
+    app.send({ type: 'memory_data', stats: { ...stats, indexTokens: 12400 } })
+    expect(app.html()).toContain('动态索引 12.4k / 12k（103%，已超限，下轮自动反思）')
+    expect(host!.querySelector('.ctx-hint-warn')).not.toBeNull()
   })
 })

@@ -27,16 +27,10 @@ describe('存根形态快照（unloadMessage × isStubMessage 对拍）', () => 
     let withTool = 0
     for (const [label, m] of samples) {
       const stub = unloadMessage(m, {
-        // 压到 1：clipShell/clipOutput 对「不超过头+尾预算」的短内容原样
-        // 放行（短的不值得裁，设计）——想全裁就得让守卫放不进任何东西
+        // 压到 1：clipShell/clipOutput 只对「裁完不比原文短」的短内容原样
+        // 放行（占位 7 字，设计）——想全裁就得让守卫放不进任何东西
         threshold: 1,
         keepHeadChars: 1,
-        outputHeadChars: 1,
-        outputTailChars: 1,
-        // 短 archive：真 archive 路径 62 字符，裁剪产物会比 ~60 字符的
-        // 原文还长（最后一道守卫原样放行）——真机短输出本就裁不动，
-        // lean 由 stepId 身份判据兜底；这里用短的是让「值得裁」的都真裁
-        archive: 'x.jsonl',
       })
       // 可裁的 tool I/O：tool_result，或 input.command 是 string 的 tool_call
       // （bash）。**无 command 字段的 tool_call**（apply-patch 的 patch、

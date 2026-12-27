@@ -16,6 +16,7 @@ function makeFakeBridgeDeps() {
       | 'rehydrateTasks'
       | 'taskModels'
       | 'taskSendList'
+      | `taskClose:${string}`
       | `wakeFire:${string}`
       | `taskSend:${string}`
       | `dispatch:${string}`
@@ -95,6 +96,18 @@ function makeFakeBridgeDeps() {
         taskSendList: () => {
           calls.push({ folder, method: 'taskSendList' })
           return []
+        },
+        taskCloseFromAgent: async (task: string) => {
+          calls.push({ folder, method: `taskClose:${task}` })
+          return null
+        },
+        taskSendByOrigin: (task: string, _text: string, _originFolder: string) => {
+          calls.push({ folder, method: `taskSend:${task}` })
+          return null
+        },
+        taskCloseByOrigin: async (task: string, _originFolder: string) => {
+          calls.push({ folder, method: `taskClose:${task}` })
+          return null
         },
         wakeFire: (owner: string) => {
           calls.push({ folder, method: `wakeFire:${owner}` })

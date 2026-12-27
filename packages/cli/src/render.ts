@@ -73,6 +73,17 @@ export function createRenderer(
   let tableLines: string[] = []
   let partial = ''
   const isFence = (line: string) => /^\s*`{3,}/.test(line)
+  // 思考块的标题等第一段文字再打：只带签名的空块（Gemini functionCall 的
+  // thoughtSignature、Anthropic display:omitted）不出一行空的 [思考]
+  let thinking: 'off' | 'pending' | 'shown' = 'off'
+  // 正文尾巴错流（webview/events.ts joinTailReasoning 同口径）：本步已出过
+  // 正文之后来的第二段 reasoning 先缓冲，等本步收尾（step_finish）确认
+  // 「无工具、且它就是最后一段」才当正文接上；中间来了正文/工具就照旧
+  // 按思考打 stderr。只改展示，落盘与回传不动
+  let stepHasTool = false
+  let stepSawText = false
+  let stepSawReasoning = false
+  let tailReason: string | null = null
 
   const onText = (text: string) => {
     partial += text
@@ -155,9 +166,30 @@ export function createRenderer(
     partial = ''
   }
 
+  /** 缓冲的第二段 reasoning 按原有「思考」形态打到 stderr（不确定是正文时） */
+  const emitThinking = (text: string) => {
+    if (text === '') return
+    sink.err(`\n${errPaint.dim('[思考]')} `)
+    sink.err(errPaint.dim(text))
+    sink.err('\n')
+  }
+
+  /** 尾段 reasoning 接在正文后输出（与 text_end 同款收尾） */
+  const emitTextTail = (text: string) => {
+    onText(text)
+    flushText()
+    if (inCode || tableLines.length > 0) return
+    sink.out('\n')
+  }
+
   const on: Renderer['on'] = (agentEv) => {
     switch (agentEv.type) {
       case 'text_delta':
+        if (tailReason !== null) {
+          emitThinking(tailReason)
+          tailReason = null
+        }
+        stepSawText = true
         return onText(agentEv.text)
       case 'text_end':
         flushText()
@@ -166,13 +198,34 @@ export function createRenderer(
         return sink.out('\n')
 
       case 'reasoning_start':
-        return sink.err(`\n${errPaint.dim('[思考]')} `)
+        if (tailReason === null && stepSawText && stepSawReasoning) {
+          tailReason = ''
+          return
+        }
+        if (tailReason === null) thinking = 'pending'
+        stepSawReasoning = true
+        return
       case 'reasoning_delta':
+        if (tailReason !== null) {
+          tailReason += agentEv.text
+          return
+        }
+        if (thinking === 'pending') sink.err(`\n${errPaint.dim('[思考]')} `)
+        thinking = 'shown'
         return sink.err(errPaint.dim(agentEv.text))
-      case 'reasoning_end':
-        return sink.err('\n')
+      case 'reasoning_end': {
+        if (tailReason !== null) return
+        const shown = thinking === 'shown'
+        thinking = 'off'
+        return shown ? sink.err('\n') : undefined
+      }
 
       case 'tool_call':
+        if (tailReason !== null) {
+          emitThinking(tailReason)
+          tailReason = null
+        }
+        stepHasTool = true
         return sink.out(
           `\n${outPaint.cyan('$')} ${describe(agentEv.name, agentEv.input, outPaint)}\n`,
         )
@@ -202,12 +255,28 @@ export function createRenderer(
             ? `距上次响应 ${fmtInterval(agentEv.sinceMs)}，缓存已过期、横竖全价，顺手把最早的 ${agentEv.count} 条归档了，之后基数更小`
             : agentEv.reason === 'force'
               ? `超出模型上限，紧急归档 ${agentEv.count} 条（含最近上下文）`
-              : `上下文接近上限，最早的 ${agentEv.count} 条已归档到磁盘，模型需要时会自己读回来`
+              : agentEv.reason === 'merge'
+                ? agentEv.count > 0
+                  ? `后台摘要已合并生效，顺手把最早的 ${agentEv.count} 条归档到磁盘`
+                  : '后台摘要已合并生效，上下文已精简'
+                : `上下文接近上限，最早的 ${agentEv.count} 条已归档到磁盘，模型需要时会自己读回来`
         return sink.err(`\n${errPaint.dim(`（${text}）`)}\n`)
       }
       case 'model_switch':
         return sink.err(`${errPaint.dim(`── 模型已从 ${agentEv.from} 切换到 ${agentEv.to} ──`)}\n`)
       case 'step_finish':
+        {
+          const tail = tailReason
+          tailReason = null
+          if (tail !== null && tail !== '') {
+            // 本步无工具 + 第二段 reasoning 是流末最后一段 → 正文尾巴错流
+            if (stepHasTool) emitThinking(tail)
+            else emitTextTail(tail)
+          }
+          stepHasTool = false
+          stepSawText = false
+          stepSawReasoning = false
+        }
         foot.inputTokens = agentEv.usage.inputTokens
         foot.outputTokens = agentEv.usage.outputTokens
         foot.contextTokens = agentEv.contextTokens
@@ -226,7 +295,6 @@ export function createRenderer(
       // 这几个在 CLI 里没有对应的显示：text_start 靠 delta 自然开头，
       // tool_input_* 是参数流式拼装的中间态（拼完了才是 tool_call）
       case 'text_start':
-      case 'tool_input_start':
       case 'tool_input_delta':
       // 后台进程快照是 vscode UI 的东西，终端里没地方放（孤儿列表
       // session 内存里也有，真要时 ps 一下就行）
@@ -234,12 +302,24 @@ export function createRenderer(
       // 插话投进历史的位置信号，终端没有排队气泡要摆
       case 'input_delivered':
         return
+      case 'tool_input_start':
+        if (tailReason !== null) {
+          emitThinking(tailReason)
+          tailReason = null
+        }
+        stepHasTool = true
+        return
       default:
         return assertNever(agentEv)
     }
   }
 
   const done = () => {
+    // 流中途断掉（没有 step_finish）时缓冲里的第二段思考兜底按「思考」输出，不丢
+    if (tailReason !== null) {
+      emitThinking(tailReason)
+      tailReason = null
+    }
     // 整轮结束围栏还开着（模型忘写闭合/输出被截断）才兜底原样放——
     // 一字不丢，只是这块不高亮
     if (inCode) {

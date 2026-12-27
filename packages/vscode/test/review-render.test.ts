@@ -109,6 +109,22 @@ describe('回复批阅渲染', () => {
     expect(app.host.querySelector('.review-tool')).toBeNull()
   })
 
+  it('表态完成（同意/回复确认）后焦点回到主输入框（12-07 用户：点完直接打字回车发送）', async () => {
+    const app = mount()
+    app.send(state(false))
+    say(app, '这是已完成的回答')
+    await selectAndMouseUp(app, app.host.querySelector('.assistant.markdown') as Element)
+    const okBtn = Array.from(app.host.querySelectorAll('.review-tool button')).find((b) =>
+      (b.textContent ?? '').includes('同意'),
+    )
+    await act(async () => {
+      okBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    const composer = document.querySelector('.composer textarea')
+    expect(composer).toBeTruthy()
+    expect(document.activeElement).toBe(composer)
+  })
+
   it('不同意一键记下，工具条关闭', async () => {
     const app = mount()
     app.send(state(false))

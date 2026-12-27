@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -107,35 +107,35 @@ async function touchDisk(dir: string) {
 }
 
 describe('system prompt 快照沿用（缓存热不重读）', () => {
-  it('goal 与旧 lesson 同进快照；热重建保旧、压缩点更新、超额报错保旧', async () => {
+  it('动态记忆索引同进快照；热重建保旧、压缩点更新（2026-12-08 起索引取代四节常驻）', async () => {
     const w = await workspace()
-    const dir = join(w.dir, '.simple-code/notes/goal')
-    await mkdir(dir, { recursive: true })
+    await mkdir(join(w.dir, '.simple-code/notes'), { recursive: true })
     await mkdir(join(w.dir, '.simple-code/lessons'), { recursive: true })
     await writeFile(join(w.dir, '.simple-code/lessons/legacy.md'), '# 历史教训')
-    const body = (target: string) =>
-      `---\nstatus: active\ncurrent: true\n---\n## 这件事是什么\n跨请求协作\n## 目标\n${target}\n## 当前范围与边界\n不越权\n## 怎样算达到目标\n实际验证`
-    await writeFile(join(dir, 'now.md'), body('目标第一版'))
+    // 触发初版收录；「磁盘改动」改 index.md 的行（write 的原子第二步就落在它上面）
+    await writeFile(
+      join(w.dir, '.simple-code/notes/now.md'),
+      '---\nname: now\ndescription: 结论第一版\n---\n\n# N\n',
+    )
     const first = await w.open([says('好')])
     await collect(first.session.send('第一轮'))
-    expect(first.seen[0]?.system).toContain('目标第一版')
+    expect(first.seen[0]?.system).toContain('结论第一版')
     expect(first.seen[0]?.system).toContain('legacy')
     await first.session.close()
-    await writeFile(join(dir, 'now.md'), body('目标第二版'))
+    await writeFile(
+      join(w.dir, '.simple-code/index.md'),
+      (await readFile(join(w.dir, '.simple-code/index.md'), 'utf8')).replace(
+        '结论第一版',
+        '结论第二版',
+      ),
+    )
     const hot = await w.open([says('好'), says('好'), says('好')])
     await collect(hot.session.send('第二轮'))
-    expect(hot.seen[0]?.system).toContain('目标第一版')
-    expect(hot.seen[0]?.system).not.toContain('目标第二版')
+    expect(hot.seen[0]?.system).toContain('结论第一版')
+    expect(hot.seen[0]?.system).not.toContain('结论第二版')
     expect((await hot.session.compactNow()).ok).toBe(true)
     await collect(hot.session.send('第三轮'))
-    expect(hot.seen[1]?.system).toContain('目标第二版')
-    await writeFile(join(dir, 'now.md'), body('中'.repeat(5000)))
-    const compact = await hot.session.compactNow()
-    // 2026-11-03 起超预算降级为截断（note-budget.ts），不再报错保旧
-    expect(compact.ok).toBe(true)
-    await collect(hot.session.send('第四轮'))
-    expect(hot.seen[2]?.system).toContain('已截断')
-    expect(hot.seen[2]?.system).not.toContain('中'.repeat(5000))
+    expect(hot.seen[1]?.system).toContain('结论第二版')
     await hot.session.close()
   })
   it('缓存热：切目录/重开面板这类重建沿用快照，磁盘上的新事件进不来', async () => {
@@ -159,7 +159,7 @@ describe('system prompt 快照沿用（缓存热不重读）', () => {
   })
 
   it('任务会话写快照不串进主任务：重建的主任务读自己的快照，system 不在非压缩点变（2026-09-25 翻车回归）', async () => {
-    // 现场：task-ws12fr 的 stale 卸载车（任务自己的压缩点，合法）写了
+    // 现场：task-demo1 的 stale 卸载车（任务自己的压缩点，合法）写了
     // 【全文件夹共享的】prompt_snapshot；主任务会话实例随后重建（面板重开
     // /settings 变更），读到被任务换过的快照 → system 在主任务的非压缩点
     // 变了 → PrefixBrokenError。快照必须按 owner 分行，与 prefix_baseline

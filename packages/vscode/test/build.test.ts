@@ -120,7 +120,7 @@ describe('扩展构建产物', () => {
       // exthost 里炸：那里 navigator 是 VS Code 的 PendingMigrationError
       // 迁移守卫（throwing getter），typeof 也触发 getter 直接抛错，模块
       // 加载即失败——本机 Electron exthost 的 navigator 是真全局，本机
-      // 永远复现不了（2026-09-27 memeda 远端首装暴露）。build.mjs 用
+      // 永远复现不了（2026-09-27 某项目远端首装暴露）。build.mjs 用
       // define 把 navigator 钉成 undefined（探测分支被常量折叠整体消除），
       // 这两条断言锁住 define 不被弄丢。webview 是浏览器，navigator 是
       // 真的，不受此限

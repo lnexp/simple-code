@@ -77,6 +77,7 @@ function fakeTaskSession(
       },
       historyRowsWindowed: () => ({ rows: [], floor }),
       lastTurnError: () => null,
+      lastResponseAt: () => null,
       isRunning: () => false,
       takeTaskResults: () => 0,
       interrupt: () => {
@@ -90,6 +91,9 @@ function fakeTaskSession(
       setEffort: (e: unknown) => {
         calls.push(`setEffort:${e}`)
       },
+      setSummaryInContext: (value: boolean) => {
+        ;(config.config.memory as { summaryInContext?: boolean }).summaryInContext = value
+      },
       effortState: () => ({ effort: 'high', overridden: false }),
       presetState: () => ({ current: undefined, available: [] }),
       summarizeIdle: async () => {
@@ -99,6 +103,10 @@ function fakeTaskSession(
       summaryDebt: () => false,
       seal: () => {
         calls.push('seal')
+      },
+      consolidateForClose: async () => {
+        calls.push('consolidateForClose')
+        return 0
       },
       close: async () => {
         calls.push('close')
@@ -172,6 +180,10 @@ function taskHarness(options: {
   const built: string[] = []
   /** 两个 session 工厂各自收到的开轮回调（自动反思挂点，reflect-auto.ts） */
   const turnHooks: { main?: (turnsSince: (at: number) => number) => void; task?: unknown } = {}
+  /** 两个 session 工厂各自收到的索引渲染完回调。bridge 里 onTurnStart 是
+   *  TDZ 包装、onIndexRendered 传 autoReflect 本体，两者比不了 toBe——
+   *  单记一份，断言两个工厂拿到的是同一个本体 */
+  const indexHooks: { main?: () => void; task?: unknown } = {}
   const choiceStore = {
     stored: new Map<string, unknown>(),
     get: (dir: string) => (choiceStore.stored.get(dir) as never) ?? null,
@@ -199,8 +211,9 @@ function taskHarness(options: {
     post: (m: ToWebview) => {
       posted.push(m)
     },
-    session: async (_requestApproval, onTurnStart) => {
+    session: async (_requestApproval, onTurnStart, onIndexRendered) => {
       turnHooks.main = onTurnStart
+      indexHooks.main = onIndexRendered
       built.push('main')
       const session = {
         root: '/tmp/x',
@@ -208,6 +221,7 @@ function taskHarness(options: {
         historyRows: () => [],
         historyRowsWindowed: () => ({ rows: [], floor: null }),
         lastTurnError: () => null,
+        lastResponseAt: () => null,
         isRunning: () => false,
         takeTaskResults: () => mainTaken(),
         interrupt: () => {},
@@ -215,6 +229,7 @@ function taskHarness(options: {
         terminateBg: () => [],
         setModel: () => {},
         setEffort: () => {},
+        setSummaryInContext: () => {},
         effortState: () => ({ effort: 'high', overridden: false }),
         presetState: () => ({ current: undefined, available: [] }),
         summarizeIdle: async () => {
@@ -246,8 +261,9 @@ function taskHarness(options: {
       } as unknown as Session
       return session
     },
-    taskSession: async (_manifest, _requestApproval, onTurnStart) => {
+    taskSession: async (_manifest, _requestApproval, onTurnStart, onIndexRendered) => {
       turnHooks.task = onTurnStart
+      indexHooks.task = onIndexRendered
       built.push('task')
       const err = options.taskSessionErrors?.shift()
       if (err !== undefined) throw err
@@ -283,6 +299,7 @@ function taskHarness(options: {
     taskFake,
     built,
     turnHooks,
+    indexHooks,
     choiceStore,
     summaryStore,
     attendanceStore,
@@ -697,6 +714,8 @@ describe('分身任务接线', () => {
       expect(String(fails[0]?.error)).toContain('摘要模型 503')
       const close = calls.find((c) => c.ev === 'task_close')
       expect(close).toMatchObject({ rounds: 3, failures: 3, debtLeft: true })
+      // 仍有未清 L0 欠账时不收口（避免跨未摘要区合并）
+      expect(h.taskFake.calls).not.toContain('consolidateForClose')
       for (const k of ['ms', 'flipped', 'sumDeleted', 'msgDeleted', 'segments']) {
         expect(typeof close?.[k]).toBe('number')
       }
@@ -722,6 +741,13 @@ describe('分身任务接线', () => {
     // 排空前先 seal：末轮 aborted 也得摘（note task-close-aborted-tail-unsummarized）
     expect(h.taskFake.calls.indexOf('seal')).toBeGreaterThan(-1)
     expect(h.taskFake.calls.indexOf('seal')).toBeLessThan(h.taskFake.calls.indexOf('summarizeIdle'))
+    // L0 债排空后再收口、收口在 close 之前
+    expect(h.taskFake.calls.indexOf('consolidateForClose')).toBeGreaterThan(
+      h.taskFake.calls.indexOf('summarizeIdle'),
+    )
+    expect(h.taskFake.calls.indexOf('consolidateForClose')).toBeLessThan(
+      h.taskFake.calls.indexOf('close'),
+    )
     // manifest 删了（任务不复存在）
     expect(
       readdirSync(join(h.depsFolder, '.simple-code', 'tasks')).filter((f) => f.endsWith('.json')),
@@ -942,6 +968,7 @@ describe('分身任务接线', () => {
           meta: null,
           elapsedMs: null,
           finishedAt: null,
+          usage: null,
         },
       ],
       next: 42,
@@ -1978,8 +2005,14 @@ describe('自动反思接线', () => {
   const startFile = (h: ReturnType<typeof taskHarness>) =>
     join(h.depsFolder, '.simple-code', 'reflect.json')
 
-  it('主任务开轮到门槛 → 派「反思」；任务 session 拿到的是同一个回调', async () => {
+  it('主任务开轮到门槛（索引超限）→ 派「反思」；任务 session 拿到的是同一个回调', async () => {
     const h = taskHarness({})
+    // 门槛 = 动态记忆索引 >12k（2026-12-08 起，24h+30 轮退役）
+    mkdirSync(join(h.depsFolder, '.simple-code'), { recursive: true })
+    writeFileSync(
+      join(h.depsFolder, '.simple-code', 'index.md'),
+      `# 索引\n\n## note 索引\n\n- pad — ${'长'.repeat(12_400)}\n`,
+    )
     h.bridge.handle({ type: 'ready' })
     h.bridge.handle({ type: 'send', text: '你好' })
     await settle()
@@ -1994,6 +2027,28 @@ describe('自动反思接线', () => {
     expect(h.built).toContain('task')
     expect(h.turnHooks.task).toBe(hook)
     expect(readFileSync(startFile(h), 'utf8')).toMatch(/"lastStart": "\d{4}-\d{2}-\d{2} /)
+  })
+
+  it('索引渲染完挂点：调它也派「反思」，任务 session 拿到同一个 onIndexRendered', async () => {
+    const h = taskHarness({})
+    mkdirSync(join(h.depsFolder, '.simple-code'), { recursive: true })
+    writeFileSync(
+      join(h.depsFolder, '.simple-code', 'index.md'),
+      `# 索引\n\n## note 索引\n\n- pad — ${'长'.repeat(12_400)}\n`,
+    )
+    h.bridge.handle({ type: 'ready' })
+    h.bridge.handle({ type: 'send', text: '你好' })
+    await settle()
+    // 前提同上：门槛前没有任何任务，派出来的「反思」不是别处来的
+    expect(h.indexHooks.main).toBeTypeOf('function')
+    expect(tasksSnapshot(h)?.tasks ?? []).toHaveLength(0)
+    h.indexHooks.main?.()
+    await settle()
+    await settle()
+    expect(tasksSnapshot(h)?.tasks.map((t) => t.name)).toEqual(['反思'])
+    // onIndexRendered 位必须传 bridge 里唯一的 autoReflect 本体（传成别的
+    // 函数或两处不一致都在这红）；onTurnStart 因 TDZ 是包装，与它比不了
+    expect(h.indexHooks.task).toBe(h.indexHooks.main)
   })
 
   it('反思按钮派出成功也记派出时间', async () => {

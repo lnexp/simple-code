@@ -138,12 +138,6 @@ const TARGETS = [
     options: { platform: 'node', format: 'esm', target: 'node22' },
   },
   {
-    name: 'event-bin',
-    entry: 'packages/cli/src/event-bin.ts',
-    outfile: 'packages/cli/dist/event.js',
-    options: { platform: 'node', format: 'esm', target: 'node22' },
-  },
-  {
     name: 'skill-bin',
     entry: 'packages/cli/src/skill-bin.ts',
     outfile: 'packages/cli/dist/skill.js',
@@ -170,7 +164,7 @@ const TARGETS = [
       // 真全局，而是 VS Code 的迁移守卫（PendingMigrationError 的 throwing
       // getter）——typeof 也会触发 getter 直接抛错，模块加载即失败。本机
       // Electron exthost 的 navigator 是真全局，所以本机永远复现不了
-      // （2026-09-27 memeda 远端首装才暴露）。define 把标识符替换成
+      // （2026-09-27 某项目远端首装才暴露）。define 把标识符替换成
       // undefined：typeof undefined 安全，?. 链安全，属性键 navigator: 不受
       // 影响。webview 千万别加——浏览器里 navigator 是真的
       define: { navigator: 'undefined' },
@@ -340,9 +334,11 @@ console.log('copied README.md + LICENSE (vscode package root)')
 // vsce 就带不上，$SIMPLE_CODE_* 指向空文件静默失败（event.js 漏过一次）
 // 显式清理旧产物，否则增量构建会把已退役命令打进下一版包。
 for (const dir of ['packages/cli/dist', 'packages/vscode/dist']) {
-  await unlink(`${root}${dir}/lesson.js`).catch((e) => {
-    if (e.code !== 'ENOENT') throw e
-  })
+  for (const legacy of ['lesson.js', 'event.js']) {
+    await unlink(`${root}${dir}/${legacy}`).catch((e) => {
+      if (e.code !== 'ENOENT') throw e
+    })
+  }
 }
 for (const bin of [
   'webfetch.js',
@@ -354,7 +350,6 @@ for (const bin of [
   'skill.js',
   'sc.js',
   'lsp.js',
-  'event.js',
   'imagegen.js',
   'task.js',
   'task-send.js',

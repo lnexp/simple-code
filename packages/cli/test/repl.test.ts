@@ -213,6 +213,43 @@ describe('交互式循环', () => {
     expect(err).not.toContain('范围') // 范围行 2026-09-30 删除
   })
 
+  it('/context：带 dynIndex 的新行，常驻与索引都进汇总（2026-12-12 拆两行）', async () => {
+    const { dir, globalPath } = await workspace()
+    await mkdir(join(dir, '.simple-code/memory'), { recursive: true })
+    await writeFile(
+      join(dir, '.simple-code/memory/regions.jsonl'),
+      JSON.stringify({
+        at: '2026-12-12T00:00:00Z',
+        budget: 99000,
+        overhead: 2000,
+        dynIndex: 4000,
+        cold: 0,
+        warm: 0,
+        hot: 4321,
+        stub: 0,
+        floor: 500,
+        live: 12000,
+        maxTokens: 8000,
+      }) + '\n',
+      'utf8',
+    )
+    const c = collector()
+    const code = await runInteractive({
+      cwd: dir,
+      sink: c.sink,
+      globalPath,
+      env: { TEST_KEY: KEY },
+      fetchImpl: replayRounds(['回答']).impl,
+      input: lines('/context', '/exit'),
+      output: sink0(),
+    })
+    expect(code).toBe(0)
+    const err = c.stderr()
+    // 30821 = 2000+4000+4321+500+12000+8000（漏加 dynIndex 会少 4000）
+    expect(err).toContain('上下文 30821/100000（30.8%）· 记录于 2026-12-12T00:00:00Z')
+    expect(err).toContain('常驻 2000 · 索引 4000')
+  })
+
   it('连续两轮，两轮都发了请求', async () => {
     const { code, stdout, calls } = await repl(lines('第一个问题', '第二个问题'), [
       '第一轮回答',

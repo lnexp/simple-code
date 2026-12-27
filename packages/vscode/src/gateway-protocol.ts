@@ -37,7 +37,8 @@ export type XtaskResult = {
   origin: XtaskOrigin
 }
 
-/** 网关 → 窗口的五种（前两种同 robot；dispatch/xtask-ack 为 M2 新增） */
+/** 网关 → 窗口的下发（前两种同 robot；dispatch/xtask-ack 为 M2 新增；
+ *  xsend/xclose 为 12-12 续派/关闭新增——origin = 助手目录，窗口侧按它校验） */
 export type FromGateway =
   | { type: 'allow'; ref: number; key: string }
   | { type: 'deny'; ref: number; key: string; reason?: string }
@@ -52,6 +53,15 @@ export type FromGateway =
       model?: string
       origin: XtaskOrigin
     }
+  | {
+      type: 'xsend'
+      ref: number
+      folder: string
+      task: string
+      text: string
+      origin: XtaskOrigin
+    }
+  | { type: 'xclose'; ref: number; folder: string; task: string; origin: XtaskOrigin }
   | { type: 'xtask-ack'; ref: number; ok: boolean }
 
 /** 窗口处理完任何一条网关消息后沿同连接回的话（name = dispatch 派成的任务名） */
@@ -120,6 +130,48 @@ export function parseFromGateway(line: string): FromGateway | null {
         owner: (m.origin as { owner: string }).owner,
       },
     }
+  if (
+    m.type === 'xsend' &&
+    typeof m.ref === 'number' &&
+    isStr(m.folder) &&
+    isStr(m.task) &&
+    isStr(m.text) &&
+    typeof m.origin === 'object' &&
+    m.origin !== null &&
+    isStr((m.origin as Record<string, unknown>).folder) &&
+    isStr((m.origin as Record<string, unknown>).owner)
+  )
+    return {
+      type: 'xsend',
+      ref: m.ref,
+      folder: m.folder,
+      task: m.task,
+      text: m.text,
+      origin: {
+        folder: (m.origin as { folder: string }).folder,
+        owner: (m.origin as { owner: string }).owner,
+      },
+    }
+  if (
+    m.type === 'xclose' &&
+    typeof m.ref === 'number' &&
+    isStr(m.folder) &&
+    isStr(m.task) &&
+    typeof m.origin === 'object' &&
+    m.origin !== null &&
+    isStr((m.origin as Record<string, unknown>).folder) &&
+    isStr((m.origin as Record<string, unknown>).owner)
+  )
+    return {
+      type: 'xclose',
+      ref: m.ref,
+      folder: m.folder,
+      task: m.task,
+      origin: {
+        folder: (m.origin as { folder: string }).folder,
+        owner: (m.origin as { owner: string }).owner,
+      },
+    }
   return null
 }
 
@@ -173,7 +225,8 @@ export function parseCliRequest(line: string): CliXRequest | null {
     isStr(m.root) &&
     isStr(m.folder) &&
     isStr(m.brief) &&
-    (m.model === undefined || isStr(m.model))
+    (m.model === undefined || isStr(m.model)) &&
+    (m.write === undefined || m.write === true)
   )
     return {
       type: 'cli-dispatch',
@@ -181,7 +234,12 @@ export function parseCliRequest(line: string): CliXRequest | null {
       folder: m.folder,
       brief: m.brief,
       ...(typeof m.model === 'string' ? { model: m.model } : {}),
+      ...(m.write === true ? { write: true } : {}),
     }
+  if (m.type === 'cli-send' && isStr(m.root) && isStr(m.folder) && isStr(m.task) && isStr(m.text))
+    return { type: 'cli-send', root: m.root, folder: m.folder, task: m.task, text: m.text }
+  if (m.type === 'cli-close' && isStr(m.root) && isStr(m.folder) && isStr(m.task))
+    return { type: 'cli-close', root: m.root, folder: m.folder, task: m.task }
   return null
 }
 

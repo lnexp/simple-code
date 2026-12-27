@@ -113,21 +113,3 @@ async function purgeOld(dir: string): Promise<void> {
 
 /** 测试与探测用：算出来会写哪个文件（不写盘） */
 export const runLogPath = (): string => join(homedir(), '.simple-code', 'logs', fileName())
-
-/**
- * recall 选择器「回了东西却一个名字都没认出来」时的原文（session.ts 的
- * unparsed）。文件头「只记元数据」管的是按天的运行日志；这是单独一个文件，
- * 只为查格式问题——2026-11-20 近两周 5–7% 的 recall_select 是 unparsed，
- * 原文没记、看不出原因。同 approval-unparsed.jsonl：不按天切、不清理（一次
- * 一行、量小），同步写（频率低）。路径每次现算，测试换 HOME 即可
- */
-export function logRecallUnparsed(ev: Record<string, unknown>): void {
-  try {
-    const dir = join(homedir(), '.simple-code', 'logs')
-    mkdirSync(dir, { recursive: true })
-    const line = `${JSON.stringify({ at: new Date().toISOString(), ...ev })}\n`
-    appendFileSync(join(dir, 'recall-unparsed.jsonl'), line, 'utf8')
-  } catch {
-    // 日志失败不影响主流程（同 logRunTo 的约定）
-  }
-}

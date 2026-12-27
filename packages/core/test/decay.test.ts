@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { decayCutoff } from '../src/tools/decay.ts'
-import { listEvents, searchEvents } from '../src/tools/events.ts'
 import { listLessons, searchLessons } from '../src/tools/lesson.ts'
 import { listNotes, searchNotes } from '../src/tools/note.ts'
 
@@ -19,7 +18,7 @@ const stamp = (d: Date): string =>
 let root: string
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'sc-decay-'))
-  for (const lib of ['notes', 'lessons', 'events'])
+  for (const lib of ['notes', 'lessons'])
     mkdirSync(join(root, '.simple-code', lib), { recursive: true })
 })
 afterAll(() => {
@@ -99,38 +98,5 @@ describe('lesson 衰减（信号 = lastRead ?? mtime）', () => {
     const text = readFileSync(p, 'utf8').replace(/^---$/m, `---\nlastRead: ${stamp(NOW)}`)
     writeFileSync(p, text, 'utf8')
     expect(listLessons(root)).toContain('old-lesson') // 心跳把它救回可见
-  })
-})
-
-describe('event 衰减（信号 = max(lastRead, updated) ?? created）', () => {
-  beforeEach(() => {
-    const dir = join(root, '.simple-code', 'events')
-    const make = (name: string, created: string, updated?: string): void => {
-      writeFileSync(
-        join(dir, `${name}.md`),
-        `---\nname: ${name}\ndescription: ${name} 描述\ncreated: ${created}${updated ? `\nupdated: ${updated}` : ''}\n---\n\n# ${name} — ${name} 描述\n\n## 进展\n\n- 一句\n`,
-        'utf8',
-      )
-    }
-    make('old-ev', OLD)
-    make('fresh-ev', stamp(NOW))
-    // created 很旧但上周 progress 过（updated 新）→ 活跃，不收
-    make('active-ev', OLD, stamp(NOW))
-  })
-
-  it('list：休眠的收起、活跃的保留；--all 全量', () => {
-    const out = listEvents(root)
-    expect(out).toContain('fresh-ev')
-    expect(out).toContain('active-ev')
-    expect(out).not.toContain('old-ev —')
-    expect(out).toContain('另有 1 条超半年未用已收起')
-    expect(listEvents(root, true)).toContain('old-ev')
-  })
-
-  it('search 同口径', () => {
-    const out = searchEvents(root, '描述')
-    expect(out).not.toContain('old-ev —')
-    expect(out).toContain('active-ev')
-    expect(searchEvents(root, '描述', true)).toContain('old-ev')
   })
 })

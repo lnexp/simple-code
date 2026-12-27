@@ -54,6 +54,7 @@
     "test/settings-wiring.test.ts",
     "test/task-rename.test.ts",
     "test/review-compose.test.ts",
-    "test/review-render.test.ts"
+    "test/review-render.test.ts",
+    "test/cache-countdown.test.ts"
   ]
 }

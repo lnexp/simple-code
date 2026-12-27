@@ -20,7 +20,7 @@ import { createRouter, type Router } from '../src/router.ts'
 import { App } from '../webview/App.tsx'
 
 /**
- * 真机复现回归（2026-11-12 真项目 task-4yjq6c）：
+ * 真机复现回归（2026-11-12 真项目 task-demo5）：
  * CLI 派单（via agent）跑超 100 个 DB step 后，打开任务或切目录恢复选中时，
  * task_open 重推 task_hydrate 把在途 task_fetchHistory 的 loading 清回 false，
  * 引爆双链乒乓锁步拉取，每页各 prepend 两遍——任务书气泡出现两次。
@@ -203,7 +203,7 @@ const waitUntil = async (pred: () => boolean, timeoutMs = 15_000): Promise<void>
 }
 
 /**
- * 与真项目 turn 9885 同构的 127 个 DB step（窗口外 53 行 = 1*50 + 3）：
+ * 与真项目长轮同构的 127 个 DB step（窗口外 53 行 = 1*50 + 3）：
  * step 1 = user 任务书，step 2 = 并行 2 个 bash（「1 步 2 个操作」），
  * step 3..126 = 124 个单命令 step，step 127 = 末条回复（总计 126 个操作）
  */
@@ -247,9 +247,9 @@ describe('任务视图长轮窗口化分页不重复（真项目真机复现）'
     })
 
     await waitUntil(() => host.querySelector('.folder-head') !== null)
-    const brief = '大知识库跳过摘要与glob工具·实现\n请按方案实现并跑通测试。'
+    const brief = '示例项目跳过摘要与glob工具·实现\n请按方案实现并跑通测试。'
     const dispatched = await router.dispatchFromAgent({ root: rootA, brief, owner: '' })
-    expect(dispatched).toEqual({ ok: true, name: '大知识库跳过摘要与glob工具·实现' })
+    expect(dispatched).toEqual({ ok: true, name: '示例项目跳过摘要与glob工具·实现' })
     await waitUntil(() => host.querySelector('.branch-strip .task-close') !== null)
 
     // 路径 1：点击任务 tab（触发 setBranch + task_open 与自动触顶分页并发）
@@ -272,11 +272,11 @@ describe('任务视图长轮窗口化分页不重复（真项目真机复现）'
     await new Promise((r) => setTimeout(r, 60))
     expect(host.querySelectorAll('.user')).toHaveLength(1)
 
-    // 路径 3：第二轮用户追问跑中（对齐真机 turn 9892 运行态截图）
+    // 路径 3：第二轮用户追问跑中（对齐真机运行态）
     router.handle({
       type: 'task_send',
-      task: '大知识库跳过摘要与glob工具·实现',
-      text: 'DEV我已经执行了，你来本地启动验证下吧',
+      task: '示例项目跳过摘要与glob工具·实现',
+      text: '我改好了，你来本地启动验证一下吧',
     })
     await waitUntil(() => host.textContent?.includes('正在本地启动验证') ?? false)
     const taskBriefs = Array.from(host.querySelectorAll('.user')).filter((e) =>

@@ -200,6 +200,40 @@ describe('派任务桥', () => {
       404,
     )
   })
+
+  it('/close：关任务交给 closer；缺任务名 / 非法 owner 400；拒绝原因透传；不接的宿主 404', async () => {
+    const got: unknown[] = []
+    const server = createTaskBridge({
+      token: 'tok',
+      dispatch: async () => ({ ok: false, error: '不该到这' }),
+      models: async () => ({ ok: false, error: '不该到这' }),
+      close: async (req) => {
+        got.push(req)
+        // owner 是主任务 ''（空串有效）——判据在 tasks 层，桥只透传
+        return req.task === '别人开的'
+          ? { ok: false, error: '不是你派出的任务（它是用户开的）' }
+          : { ok: true }
+      },
+    })
+    servers.push(server)
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const res = await post(`${base}/close`, { root: '/w/a', task: '调研分支', owner: '' })
+    expect(await res.json()).toEqual({ ok: true })
+    expect(got).toEqual([{ root: '/w/a', task: '调研分支', owner: '' }])
+    // 参数校验：缺任务名、owner 非法（null / 乱串）
+    expect((await post(`${base}/close`, { root: '/w/a', task: '', owner: '' })).status).toBe(400)
+    expect((await post(`${base}/close`, { root: '/w/a', task: 't', owner: null })).status).toBe(400)
+    expect(
+      (await post(`${base}/close`, { root: '/w/a', task: 't', owner: '../evil' })).status,
+    ).toBe(400)
+    // 拒绝原因透传（判据在 tasks 层，示例：不是你派出的任务）
+    const deny = await post(`${base}/close`, { root: '/w/a', task: '别人开的', owner: '' })
+    expect(await deny.json()).toEqual({ ok: false, error: '不是你派出的任务（它是用户开的）' })
+    // 不接 close 的宿主（只给 dispatch/models）
+    const b = await bridge()
+    expect((await post(`${b.base}/close`, { root: '/w/a', task: 't', owner: '' })).status).toBe(404)
+  })
 })
 
 describe('pickTaskModel（规则 14）', () => {

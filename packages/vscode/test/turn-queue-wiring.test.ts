@@ -57,6 +57,7 @@ function fakeSession(opts: {
     historyPage: () => ({ rows: [], next: null }),
     historyRowsWindowed: () => ({ rows: [], floor }),
     lastTurnError: () => null,
+    lastResponseAt: () => null,
     isRunning: () => false,
     takeTaskResults: () => 0,
     // 停止：放行挂着的轮（结局由宿主的 stopRequested 判成 stopped）

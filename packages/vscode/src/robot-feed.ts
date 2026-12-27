@@ -151,6 +151,11 @@ export function createRobotFeed(opts?: {
    *  不报的话网关根本收不到这条，开关开着也推不出去。代价：只报一次，那一刻
    *  网关没连着（重启中）就丢了。robot 不开——它只显示此刻看不到的 */
   reportSeenOnce?: boolean
+  /** 助手目录（readAssistantFolder 同口径：精确比较、不 resolve）。12-11
+   *  用户定：桌面机器人与手机推送同一规则（gateway-hub.ts pushItems 12-07
+   *  拍板那段）——助手主任务的 done 只提醒末尾带〔待回复〕的；error 与
+   *  助手目录里的分身任务照旧 */
+  assistantFolder?: string | null
 }) {
   /** 看过（seen 过一次）或在机器人上关掉的完成/出错。key 带结束时刻，
    *  同一任务下一轮结束是新 key */
@@ -176,6 +181,17 @@ export function createRobotFeed(opts?: {
     const last = t.lastTurn
     if (t.running || last === null || last.end === 'stopped') return null
     if (t.userTouched !== true) return null
+    // 12-11 与手机推送同规则（gateway-hub.ts pushItems）：助手主任务的 done
+    // 只在末尾带〔待回复〕时提醒（gateway-assistant 的 turn 文案约定，末行
+    // 精确四字加括号）——不带的是空轮（「表情互动，跳过」这类），一天几百条
+    if (
+      opts?.assistantFolder != null &&
+      f === opts.assistantFolder &&
+      t.task === null &&
+      last.end === 'done' &&
+      !last.text.trimEnd().endsWith('〔待回复〕')
+    )
+      return null
     const key = `${f}#${t.task ?? ''}#${last.at}`
     if (consumed.has(key)) return null
     // 用户正看着这个任务时结束的、或之后回来看到了：算处理过，以后也不再提醒

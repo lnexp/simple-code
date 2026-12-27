@@ -125,6 +125,16 @@ export type Usage = {
   serverRounds?: number
 }
 
+/**
+ * 一轮的累计用量：该轮所有 LLM 请求的 usage 相加（一轮里工具循环每步一次
+ * 请求）。字段口径同 Usage——前三项之和 = 完整输入量，缓存命中率 =
+ * cacheReadInputTokens ÷ 三者之和。页脚的 token/缓存命中率用它。
+ */
+export type TurnUsage = Pick<
+  Usage,
+  'inputTokens' | 'outputTokens' | 'cacheCreationInputTokens' | 'cacheReadInputTokens'
+>
+
 export type FinishReason = 'stop' | 'tool-calls' | 'length' | 'content-filter' | 'error'
 
 /**

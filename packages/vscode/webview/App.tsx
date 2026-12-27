@@ -14,6 +14,7 @@ import type {
   ApprovalRequest,
   Attendance,
   FolderState,
+  GatewayChats,
   GatewayCheck,
   RegionsInfo,
   TaskDraftDefaults,
@@ -21,6 +22,7 @@ import type {
   ToWebview,
   TurnQueueView,
 } from '../src/protocol.ts'
+import { CacheCountdown } from './cache-countdown.tsx'
 import { EffortPicker, FolderTabs, ModelPicker, PresetPicker } from './controls.tsx'
 import { ContextPanel, compactText } from './ctx-panel.tsx'
 import { attachLabel, CurrentFileButton } from './currentFile.tsx'
@@ -82,6 +84,7 @@ type Controls = Pick<
   | 'attendance'
   | 'summaryInContext'
   | 'contextWindow'
+  | 'cacheTtlMs'
 >
 
 const noControls: Controls = {
@@ -94,6 +97,7 @@ const noControls: Controls = {
   attendance: 'attended' as const,
   summaryInContext: true,
   contextWindow: 0,
+  cacheTtlMs: 0,
 }
 
 type PageState = {
@@ -168,6 +172,9 @@ export function App() {
   const [larkCli, setLarkCli] = useState<string | null>(null)
   const [larkCheck, setLarkCheck] = useState<GatewayCheck | null>(null)
   const [larkBusy, setLarkBusy] = useState(false)
+  /** 个人助手分区「加载我的群」：结果等按钮；busy 由发消息置位、回执复位 */
+  const [chats, setChats] = useState<GatewayChats | null>(null)
+  const [chatsBusy, setChatsBusy] = useState(false)
   /** 桌面机器人开关（robot_state 推来）。null = 非 mac，分区不显示 */
   const [robot, setRobot] = useState<RobotState>(null)
   // 消息 handler 是空依赖（folderRef 同款理由）：在里面读 settings 拿到的
@@ -381,10 +388,13 @@ export function App() {
         setView({
           ...emptyView(),
           items: msg.items,
+          // 当前 step 的起点由宿主镜像给（跑着时重开面板，基线可能停在一步中间）
+          stepStart: msg.stepStart ?? msg.items.length,
           // 水位/上一轮用量随镜像一起回（ChatView 的字段不在 items 里）
           contextTokens: msg.contextTokens ?? 0,
           lastTiming: msg.lastTiming ?? null,
           queued: msg.queued ?? [],
+          cacheAnchorAt: msg.cacheAnchorAt ?? null,
         })
         putHistory(freshPage(msg.epoch))
       } else if (msg.type === 'historyPage') {
@@ -397,7 +407,12 @@ export function App() {
           loading: false,
           ...(cur.epoch === undefined ? {} : { epoch: cur.epoch }),
         })
-        setView((v) => ({ ...v, items: [...msg.items, ...v.items] }))
+        // prepend 让 items 下标后移，stepStart 跟着加，不然「本步」错位切进历史
+        setView((v) => ({
+          ...v,
+          items: [...msg.items, ...v.items],
+          stepStart: v.stepStart + msg.items.length,
+        }))
       } else if (msg.type === 'task_historyPage') {
         const cur = taskHistoryRef.current[msg.name] ?? freshPage()
         if (!acceptsPage(cur, msg)) return
@@ -412,6 +427,7 @@ export function App() {
           [msg.name]: {
             ...(v[msg.name] ?? emptyView()),
             items: [...msg.items, ...(v[msg.name]?.items ?? [])],
+            stepStart: (v[msg.name]?.stepStart ?? 0) + msg.items.length,
           },
         }))
       } else if (msg.type === 'memory_data') {
@@ -438,7 +454,11 @@ export function App() {
           attendance: msg.attendance,
           summaryInContext: msg.summaryInContext,
           contextWindow: msg.contextWindow,
+          cacheTtlMs: msg.cacheTtlMs ?? 0,
         })
+        // 倒计时起点的主干通道：getter 值与 webview 从 step_finish 记的
+        // 同源（markResponded 先于事件发出），覆盖总是同值或更新，不会回拨
+        setView((v) => ({ ...v, cacheAnchorAt: msg.lastResponseAt ?? null }))
         setTaskDraft(msg.taskDraft)
         // 跑完了（正常结束、中断、报错都走这条）——给页脚记时间
         if (wasRunning.current && !msg.running) {
@@ -559,9 +579,11 @@ export function App() {
             [msg.name]: {
               ...emptyView(),
               items: msg.items,
+              stepStart: msg.stepStart ?? msg.items.length,
               contextTokens: msg.contextTokens ?? 0,
               lastTiming: msg.lastTiming ?? null,
               queued: msg.queued ?? [],
+              cacheAnchorAt: msg.cacheAnchorAt ?? null,
             },
           }))
           putTaskHistory(msg.name, freshPage(msg.epoch))
@@ -583,6 +605,9 @@ export function App() {
       } else if (msg.type === 'gateway_check_result') {
         setLarkCheck(msg.result)
         setLarkBusy(false)
+      } else if (msg.type === 'gateway_chats_result') {
+        setChats({ chats: msg.chats, error: msg.error })
+        setChatsBusy(false)
       } else if (msg.type === 'regions') {
         setRegions(msg.info)
         setCtxPending(false)
@@ -760,6 +785,12 @@ export function App() {
             onCheck={() => {
               setLarkBusy(true)
               post({ type: 'gateway_check' })
+            }}
+            chats={chats}
+            chatsBusy={chatsBusy}
+            onChats={() => {
+              setChatsBusy(true)
+              post({ type: 'gateway_chats' })
             }}
             robot={robot}
             onRobot={(on) => post({ type: 'robot_toggle', on })}
@@ -994,6 +1025,8 @@ export function App() {
               presets: t.presets,
               imagesEnabled: t.imagesEnabled,
               contextWindow: t.contextWindow,
+              // 倒计时的 TTL 也跟分支走：没建 session 的分支不带 = 不渲染
+              cacheTtlMs: t.cacheTtlMs ?? 0,
               // 审批开关跟分支走（2026-09-22 拍板，推翻早前 folder 级口径）
               attendance: t.attendance,
               // 历史摘要开关是 folder 级，但分支面板要用它渲染开关态——
@@ -1161,10 +1194,13 @@ export function App() {
                 : rs.map((r, j) => (j === t.editIndex ? entry : r)),
             )
             setReviewTool(null)
+            // 表态完成 → 焦点回主输入框：点完批阅直接打字、回车发送（12-07 用户）
+            document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus()
           }}
           onRemove={(i) => {
             setReviews((rs) => rs.filter((_, j) => j !== i))
             setReviewTool(null)
+            document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus()
           }}
         />
       )}
@@ -1567,6 +1603,7 @@ function Item({
               model={item.model ?? model}
               elapsedMs={item.elapsedMs}
               finishedAt={item.finishedAt}
+              usage={item.usage}
               text={item.text}
             />
           )}
@@ -1975,6 +2012,15 @@ function Composer({
             {view.contextTokens > 0 && fmtTok(view.contextTokens)}
           </span>
         </button>
+        {/* 缓存倒计时（12-11 冻结例外，当晚改紧凑式挪到上下文按钮之后）：
+            显示距下次全价重写还有多久。「挂起的工具」从 items 派生——有
+            已发出未返回的 tool_call 时是工具执行/等审批态，照常倒数而不是满值 */}
+        <CacheCountdown
+          anchor={view.cacheAnchorAt}
+          ttlMs={controls.cacheTtlMs ?? 0}
+          running={running}
+          pendingTools={view.items.some((it) => it.kind === 'tool' && it.endedAt === undefined)}
+        />
         {/* 记忆面板入口：无条件渲染。历史上它是唯一冷启动可达的入口
             （reflect-trigger.md §3.1）；2026-11-03 起上下文按钮同样无条件，
             但记忆先例的形状保留 */}

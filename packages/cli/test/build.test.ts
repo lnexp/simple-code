@@ -72,11 +72,10 @@ describe('真入口判定', () => {
   })
 })
 
-describe('全部 14 个 sc-* bin 的 --help / -h 契约', () => {
+describe('全部 13 个 sc-* bin 的 --help / -h 契约', () => {
   const ALL_BINS: Array<{ bin: string; dist: string }> = [
     { bin: 'sc', dist: 'sc.js' },
     { bin: 'sc-apply-patch', dist: 'apply-patch.js' },
-    { bin: 'sc-event', dist: 'event.js' },
     { bin: 'sc-imagegen', dist: 'imagegen.js' },
     { bin: 'sc-lsp', dist: 'lsp.js' },
     { bin: 'sc-mcp', dist: 'mcp.js' },

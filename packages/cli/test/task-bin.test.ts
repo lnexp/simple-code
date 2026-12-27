@@ -193,4 +193,39 @@ describe('task-send bin', () => {
     expect(out.join('')).toContain('用法："$SIMPLE_CODE_TASK_SEND"')
     expect(await taskSendMain(['某任务'])).toBe(3)
   })
+
+  it('--close 缺名字 / 缺调用方身份退出 3', async () => {
+    const out = quiet()
+    const env = {
+      SIMPLE_CODE_TASK_PORT: '1',
+      SIMPLE_CODE_TASK_TOKEN: 'tok',
+      SIMPLE_CODE_ROOTS: '["/w/a"]',
+      SIMPLE_CODE_OWNER: '',
+    }
+    expect(await taskSendMain(['--close'], env)).toBe(3)
+    // owner 未注入才算缺（空串 = 主任务，有效值）
+    const { SIMPLE_CODE_OWNER: _drop, ...noOwner } = env
+    expect(await taskSendMain(['--close', '调研'], noOwner)).toBe(3)
+    expect(out.join('')).toContain('缺调用方身份')
+  })
+
+  it('--close 带 owner（空串 = 主任务）POST /close；拒绝退出 1、成功退出 0', async () => {
+    const b = await fakeBridge({ ok: false, error: '不是你派出的任务（它是用户开的）' })
+    const out = quiet()
+    const env = {
+      SIMPLE_CODE_TASK_PORT: b.port,
+      SIMPLE_CODE_TASK_TOKEN: 'tok',
+      SIMPLE_CODE_ROOTS: JSON.stringify(['/w/a']),
+      SIMPLE_CODE_OWNER: '',
+    }
+    expect(await taskSendMain(['--close', '调研分支'], env)).toBe(1)
+    expect(out.join('')).toContain('不是你派出的任务')
+    expect(b.paths).toEqual(['/close'])
+    expect(b.got[0]?.body).toEqual({ root: '/w/a', task: '调研分支', owner: '' })
+    const b2 = await fakeBridge({ ok: true })
+    expect(
+      await taskSendMain(['--close', '调研分支'], { ...env, SIMPLE_CODE_TASK_PORT: b2.port }),
+    ).toBe(0)
+    expect(out.join('')).toContain('已关掉「调研分支」')
+  })
 })

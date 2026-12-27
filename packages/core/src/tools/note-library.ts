@@ -1,12 +1,18 @@
 /** 五类型共用检索/写入；旧格式只读时不强制满足新写入格式。 */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { estimateTextTokens } from '../loop/tokens.ts'
 import { decayCutoff, decayNotice, parseStamp } from './decay.ts'
+import {
+  appendIndexEntry,
+  dynIndexTokens,
+  INDEX_LIMIT_TOKENS,
+  SECTION_BY_TYPE,
+} from './dyn-index.ts'
 import { LESSON_SECTIONS } from './lesson.ts'
 import {
   type NoteFile,
   type NoteType,
+  nameBoundary,
   noteWritePath,
   resolveNoteFile,
   scanNoteFiles,
@@ -19,6 +25,23 @@ type QueryOptions = { type?: NoteType; all?: boolean }
 type WriteInput = { name: string; title: string; description: string; body: string }
 
 export const GOAL_SECTIONS = ['这件事是什么', '目标', '当前范围与边界', '怎样算达到目标'] as const
+
+/** eligible = 常驻与 recall 候选的入选口径（冲突/格式问题/非 active 不进）。
+ *  原 note-budget.ts 的选择器门面，预算渲染退役（2026-12-08 动态记忆索引）
+ *  后 selector 仍在用。 */
+export function noteEligible(file: NoteFile): boolean {
+  if (file.conflict || file.issue) return false
+  const status = file.meta.status ?? (file.type === 'principle' ? 'candidate' : 'active')
+  if (status !== 'active') return false
+  if (file.type === 'principle' || file.type === 'goal') {
+    try {
+      validateNoteBody(file.copies[0]!.text, file.type)
+    } catch {
+      return false
+    }
+  }
+  return true
+}
 
 export function noteFileSignal(file: NoteFile): number | null {
   // 历史 lesson 缺 lastRead 时一直使用 mtime，不能因统一类型改用旧 created 将其隐藏。
@@ -102,11 +125,6 @@ export function noteSection(body: string, name: string): string {
     .trim()
 }
 
-/** 引用边界：前后都不是名字字符（小写、数字、连字符），防 `review-x`
- *  误命中正文里更长的 `review-x-v2` 前缀段。 */
-const nameBoundary = (name: string): RegExp =>
-  new RegExp(`(?<![a-z0-9-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9-])`)
-
 /**
  * 「读到一条，顺藤一簇」：note 名互引即图——`by:` 链、正文「见 note x」都是
  * 边，read 尾部摊开一跳邻居（本条提及谁、谁提及本条）。边只来自正文里
@@ -167,17 +185,15 @@ export function writeTypedNote(
   const text = `---\nname: ${name}\ntype: ${type}\ndescription: ${description}\nstatus: ${status}\ncreated: ${localStamp()}\n---\n\n# ${input.title.trim()}\n\n${input.body.trim()}\n`
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, text, { encoding: 'utf8', flag: 'wx' })
-  const result = `已写入 ${path}（${type}/${name}）`
-  if (type === 'goal') {
-    // goal 是唯一整条常驻的内容，写超了常驻区会截断（note-budget.ts）。
-    // 写入时就算给 agent 看，别等 session 建立时才发现
-    const est = estimateTextTokens(
-      `### ${name}\n` +
-        GOAL_SECTIONS.map((s) => `#### ${s}\n${noteSection(input.body, s)}`).join('\n'),
-    )
-    if (est > 2100)
-      // schema.ts noteBudgetTokens 默认值，改动需同步
-      return `${result}\n⚠ 渲染约 ${est} tokens，超过 note 总预算默认 2100——常驻区会截断，请当场精简（进展节只留要点，目标与边界优先保留）`
-  }
-  return result
+  // 收录是 write 的原子第二步（§4）：append 到动态记忆索引按类型的节尾，
+  // 永不拒绝。回执带当前估算——盲窗补偿：新行要等下一个压缩点才进常驻区
+  const appended = appendIndexEntry(root, name, description, type)
+  const size = dynIndexTokens(root)
+  return `已写入 ${path}（${type}/${name}）\n${
+    appended
+      ? `已收录动态记忆索引「${SECTION_BY_TYPE[type]}」节（待整理）/ 当前索引 ${(size / 1000).toFixed(1)}k / 12k${
+          size > INDEX_LIMIT_TOKENS ? '——已超 12k，建议派反思压缩' : ''
+        }`
+      : '⚠ 动态记忆索引收录失败（可达性检查会在下个压缩点提示补行）'
+  }`
 }

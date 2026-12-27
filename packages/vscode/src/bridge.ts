@@ -4,9 +4,12 @@ import { promisify } from 'node:util'
 import {
   type AgentEvent,
   type ApprovalAsk,
+  ASSISTANT_CONFIG_PATH,
+  addTurnUsage,
   applySettingsEdit,
   type CompactResult,
   computeMemoryStats,
+  dynIndexTokens,
   type Effort,
   GLOBAL_CONFIG_PATH,
   type ImageInput,
@@ -25,6 +28,7 @@ import {
   type TaskManifest,
   type TaskModelsResponse,
   type TaskSendListEntry,
+  type TurnUsage,
   toHydrateRows,
   watchIdle,
   writeWorkspaceSummaryInContext,
@@ -40,13 +44,21 @@ import {
 import type {
   ApprovalRequest,
   Attendance,
+  GatewayChats,
   GatewayCheck,
   TaskDraftDefaults,
   ToHost,
   ToWebview,
 } from './protocol.ts'
-import { REFLECT_TASK_BOOK } from './reflect.ts'
-import { createAutoReflect, recordReflectStart } from './reflect-auto.ts'
+import { reflectTaskBook } from './reflect.ts'
+import {
+  countInboxLines,
+  createAutoReflect,
+  REFLECT_NAME,
+  readReflectMarks,
+  recordReflectFinish,
+  recordReflectStart,
+} from './reflect-auto.ts'
 import { type RobotTaskView, type TurnEnd, turnTracker } from './robot-feed.ts'
 import { pickTaskModel } from './task-bridge.ts'
 import { draftDefaults } from './task-draft.ts'
@@ -83,12 +95,14 @@ export type BridgeDeps = {
   session: (
     requestApproval: NonNullable<SessionOptions['requestApproval']>,
     onTurnStart: NonNullable<SessionOptions['onTurnStart']>,
+    onIndexRendered: NonNullable<SessionOptions['onIndexRendered']>,
   ) => Promise<Session>
   /**
    * 任务 session 工厂（task-v3）：同一个库，`task=owner 域` + `skipLock`
    * （同进程对话已持锁）。bridge 不自己建——session 的构造全在 panel 层
    * （vscode-impl.md §7 的接线纪律），这里只拿工厂。onTurnStart 与主任务
-   * 的是同一个（自动反思，reflect-auto.ts）
+   * 的是同一个（自动反思，reflect-auto.ts）；onIndexRendered 是它的补充
+   *  挂点——索引 bootstrap 与开轮同秒时的补查（session.ts 的注释）
    */
   taskSession: (
     task: TaskManifest,
@@ -96,6 +110,7 @@ export type BridgeDeps = {
       q: TaskApprovalQ,
     ) => Promise<'allow' | 'always' | 'deny' | 'timeout' | { deny: string }>,
     onTurnStart: NonNullable<SessionOptions['onTurnStart']>,
+    onIndexRendered: NonNullable<SessionOptions['onIndexRendered']>,
   ) => Promise<Session>
   /** 任务模型选择的持久化（透传 TaskCenter）。不传 = 任务配置内存态 */
   choiceStore?: TaskChoiceStore
@@ -108,6 +123,10 @@ export type BridgeDeps = {
   /** 任务级历史摘要开关的持久化（透传 TaskCenter）。不传 = 全部跟主任务 */
   summaryStore?: TaskSummaryStore
   folder: string
+  /** 助手目录（M3，panel 按 readAssistantFolder 口径算好传入）：反思走
+   *  助手版任务书 + 台账增量触发。缺省 false——单测不依赖本机真实
+   *  ~/.simple-code/assistant/config.json */
+  isAssistant?: boolean
   /** 跨项目回执上行（M2，panel 注入网关连接）：发 {folder, origin, task,
    *  status, reply} 给网关、回是否送达（ack）。false = 网关不在，
    *  tasks 侧保持 pending 等重试 */
@@ -147,6 +166,11 @@ export type BridgeDeps = {
    * gateway_push 带给界面；check 是 gateway_check 的响应
    */
   gatewayLark?: { path: () => string | null; check: () => Promise<GatewayCheck> }
+  /** 个人助手配置的读写路径（设置页「个人助手」分区，12-07）。不传 = core
+   *  默认位（与网关读的同一份）；测试注临时目录，别落真实用户目录 */
+  assistantPath?: () => string
+  /** 「个人助手」分区「加载我的群」：lark-cli chat-list。不传 = 宿主没接（测试） */
+  assistantChats?: () => Promise<GatewayChats>
   /**
    * 设置页「桌面机器人」开关（2026-11-18 用户拍板）。mac=false → 界面不
    * 显示分区；installed=false → 显示安装按钮。不传 = 同 mac:false（测试）
@@ -245,6 +269,16 @@ export type Bridge = {
   taskSendFromAgent: (task: string, text: string) => string | null
   /** task_send 不带参数：列任务（agent 的任务视野） */
   taskSendList: () => TaskSendListEntry[]
+  /** task_send --close（2026-12-11 拍板）：派单方关
+   *  自己派出的任务。判据同步拒绝；通过后等 close 排完摘要才返回。返回
+   *  null = 关上了；字符串 = 拒绝原因 */
+  taskCloseFromAgent: (task: string, owner: string) => Promise<string | null>
+  /** 跨项目续派（12-12 拍板）：网关 xsend 转来——助手目录给自己的任务发消息。
+   *  manifest.origin 校验在任务中心（tasks.sendByOrigin）。返回同 taskSendFromAgent */
+  taskSendByOrigin: (task: string, text: string, originFolder: string) => string | null
+  /** 跨项目关闭（12-12 拍板）：网关 xclose 转来——关助手自己派出的跨项目任务。
+   *  返回同 taskCloseFromAgent：null = 关上了；close 异步等完成再回 */
+  taskCloseByOrigin: (task: string, originFolder: string) => Promise<string | null>
   /** 闹钟唤醒的定向投递（wake-center → 同一条 send 路）：owner='' 主任务
    *  点火；task-xx 找 manifest.owner 匹配的任务投递。任务已关 = 静默作废
    *  （闹钟的持久层只管定时器，不救已关闭的任务） */
@@ -309,6 +343,11 @@ export function createBridge(deps: BridgeDeps): Bridge {
   /** 当前模型的上下文窗口。底栏的环形水位要拿它当分母——页脚那个
    *  「上下文 X」本来就按窗口报，两处口径必须一样 */
   let contextWindow = 0
+  /** 当前模型的缓存寿命（cacheTtlMs），底栏「缓存 N 分」的满值分母 */
+  let cacheTtlMs = 0
+  /** markResponded 的镜像：每次 step_finish 刷新。state/hydrate 带给
+   *  webview 画倒计时，null = 本会话还没响应过（不显示） */
+  let lastResponseAt: number | null = null
   /**
    * 面板还开着吗。关了之后事件照收（跑着的轮不打断）、post 进黑洞，
    * 跑完再释放。**重开面板把它翻回 true**——事件循环一直在 bridge 里，
@@ -458,13 +497,18 @@ export function createBridge(deps: BridgeDeps): Bridge {
   let lastContextTokens = 0
   let lastTiming: ChatView['lastTiming'] = null
   /**
-   * 上一轮的页脚（模型/结束时刻/耗时）。页脚字段只存在于 webview 的 view
-   * 里，hydrateItems 重建不出来——fold 重读 messages() 和 warmUp 的基线
-   * 重捕都会把它冲掉，所以 fold 时记在这里，两处补回。**只覆盖最近一轮**：
-   * 更早轮次的页脚要靠 turns meta 落盘恢复，那是另一个缺口（现状：重启
+   * 上一轮的页脚（模型/结束时刻/耗时/累计用量）。页脚字段只存在于 webview
+   * 的 view 里，hydrateItems 重建不出来——fold 重读 messages() 和 warmUp
+   * 的基线重捕都会把它冲掉，所以 fold 时记在这里，两处补回。**只覆盖最近
+   * 一轮**：更早轮次的页脚要靠 turns 落盘恢复，那是另一个缺口（现状：重启
    * 面板后历史轮本来就没有页脚，切回对齐这个语义）
    */
-  let lastFooter: { model: string | null; finishedAt: number; elapsedMs: number } | null = null
+  let lastFooter: {
+    model: string | null
+    finishedAt: number
+    elapsedMs: number
+    usage: TurnUsage | null
+  } | null = null
   const withFooter = (items: ChatItem[]): ChatItem[] => {
     if (!lastFooter) return items
     const at = items.findLastIndex((i) => i.kind === 'assistant')
@@ -493,6 +537,8 @@ export function createBridge(deps: BridgeDeps): Bridge {
     const view = {
       ...emptyView(),
       items: [...baseItems],
+      // 基线里的历史不算当前 step——重放里每个 step_finish 会把起点推到那时的末尾
+      stepStart: baseItems.length,
       contextTokens: lastContextTokens,
       lastTiming,
       queued: [...queuedUsers],
@@ -580,6 +626,11 @@ export function createBridge(deps: BridgeDeps): Bridge {
       contextTokens: mirror.contextTokens,
       ...(mirror.lastTiming ? { lastTiming: mirror.lastTiming } : {}),
       ...(mirror.queued.length > 0 ? { queued: mirror.queued } : {}),
+      stepStart: mirror.stepStart,
+      // 倒计时起点随基线恢复：重载/切回时 webview 的 anchor 会被整体
+      // 替换掉（hydrate 重建 view），不带的话切回后倒计时消失到下一次
+      // state 推送为止
+      ...(lastResponseAt !== null ? { cacheAnchorAt: lastResponseAt } : {}),
     })
   }
 
@@ -594,11 +645,23 @@ export function createBridge(deps: BridgeDeps): Bridge {
     baseItems = withFooter(baseItems)
     postMainHydrate()
   }
+  // 助手目录（M3 §5.3）：反思任务书路由 + 台账增量触发。缺省 false，
+  // 三处接线（自动/手动/收尾）统一走它
+  const isAssistant = deps.isAssistant === true
+  /** 手动反思的触发原因尾行（reflect_start 按钮 / reflect_reopen 重开）：
+   *  编码项目原句零改动；助手目录对齐其任务书分流措辞 */
+  const manualTail = (src: string): string => {
+    if (!isAssistant) return `本轮触发原因：手动（${src}）——跑全套：轻扫、词条、索引超 80% 才压缩。`
+    // 必须在 recordReflectStart 写新 startInboxLines 之前读出上次完成行号
+    const from = (readReflectMarks(deps.folder).finishInboxLines ?? 0) + 1
+    const total = countInboxLines(deps.folder)
+    return `本轮触发原因：手动（${src}）——跑全套：整理项目全景与高频对接人协作档案（inbox.jsonl 第 ${from} 行起，共 ${total} 条）、索引超 80% 顺手压缩。`
+  }
   // 自动反思（reflect-auto.ts）：主任务与其他任务开轮都查门槛，两个 session
-  // 工厂传同一个回调。autoReflect 要 tasks、在它后面建；回调到开轮才调用，
-  // 那时早已建好
-  const onTurnStart: NonNullable<SessionOptions['onTurnStart']> = (turnsSince) =>
-    autoReflect(turnsSince)
+  // 工厂传同一对回调（开轮 onTurnStart + 索引渲染完 onIndexRendered——
+  // bootstrap 与开轮同秒时开轮那次读不到文件，补查见 session.ts 注释）。
+  // autoReflect 要 tasks、在它后面建；回调到开轮才调用，那时早已建好
+  const onTurnStart: NonNullable<SessionOptions['onTurnStart']> = () => autoReflect()
   const tasks = createTaskCenter({
     folder: deps.folder,
     post: (msg) => {
@@ -606,7 +669,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
       deps.post(msg)
       return true
     },
-    session: (manifest, approve) => deps.taskSession(manifest, approve, onTurnStart),
+    session: (manifest, approve) => deps.taskSession(manifest, approve, onTurnStart, autoReflect),
     requestApproval,
     // 任务级历史摘要开关的持久化（Memento，键 = owner）与默认值兜底
     ...(deps.summaryStore !== undefined ? { summaryStore: deps.summaryStore } : {}),
@@ -627,9 +690,20 @@ export function createBridge(deps: BridgeDeps): Bridge {
     ...(deps.setTimer !== undefined ? { setTimer: deps.setTimer } : {}),
     // 排队发送（下面的 turnQueue）：任务的轮末与关闭。回调到时早已建好
     turnEnded: (owner, end) => turnQueue.turnEnded(owner, end),
+    // event 下线（2026-12-08）：反思收尾改产品侧记录——轮正常结束把最后的
+    // 回答文本交给 reflect-auto 写 reflect.json（lastFinish/lastTheme）。
+    // 只认「反思」任务（同名闸保证唯一），别的任务一律不记
+    taskRoundDone: (task, lastText) => {
+      if (task !== REFLECT_NAME) return
+      recordReflectFinish(
+        deps.folder,
+        lastText,
+        isAssistant ? countInboxLines(deps.folder) : undefined,
+      )
+    },
     closed: (owner) => turnQueue.drop(owner),
   })
-  const autoReflect = createAutoReflect({ folder: deps.folder, tasks })
+  const autoReflect = createAutoReflect({ folder: deps.folder, tasks, isAssistant })
   /**
    * 排队发送（turn-queue.ts，docs/proposals/queued-sends.md）：Ctrl+Enter 的
    * 消息，目标这一轮正常结束就发队首。发出走现有路径（主任务 send / 任务
@@ -687,7 +761,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
     // 改回去就该能自己爬起来，而不是加一层「不让它坏」的机制
     if (pending === null) {
       const mine: Promise<Session> = (closing ?? Promise.resolve())
-        .then(() => deps.session(requestApproval, onTurnStart))
+        .then(() => deps.session(requestApproval, onTurnStart, autoReflect))
         .catch((error: unknown) => {
           // 只清自己那一份：失败的 catch 可能排在 closeSession + 重建之后，
           // 无条件 pending = null 会把刚建好的新 session 误清（实测会）
@@ -712,6 +786,10 @@ export function createBridge(deps: BridgeDeps): Bridge {
     // 拦截口径不一致的话，UI 放行的图在 core 被拒、或反过来）
     imagesEnabled = session.config.model.capabilities.images || session.config.vision !== null
     contextWindow = session.config.model.contextWindow
+    // 倒计时两个字段：TTL 跟模型走；起点从 session 恢复（getter 读的
+    // 就是 markResponded 在维护的那个闭包变量）
+    cacheTtlMs = session.config.model.cacheTtlMs
+    lastResponseAt = session.lastResponseAt()
     // ?? true：真实 config 有 zod 默认值，fake session / 缺省场景回 true
     summaryInContext = session.config.config.memory?.summaryInContext ?? true
   }
@@ -774,6 +852,8 @@ export function createBridge(deps: BridgeDeps): Bridge {
       summaryInContext,
       imagesEnabled,
       contextWindow,
+      cacheTtlMs,
+      lastResponseAt,
       ...(taskDraft === null ? {} : { taskDraft }),
     })
 
@@ -865,7 +945,10 @@ export function createBridge(deps: BridgeDeps): Bridge {
       // 首开表单（设置页 2026-11-17）。别的配置错误（写坏、schema 拒收）
       // 仍走 fatal——那个表单救不了
       if (error instanceof MissingConfigError) {
-        post({ type: 'settings_view', view: await readSettingsView(await settingsPath()) })
+        post({
+          type: 'settings_view',
+          view: await readSettingsView(await settingsPath(), assistantPath()),
+        })
         return
       }
       post({ type: 'fatal', message: error instanceof Error ? error.message : String(error) })
@@ -875,6 +958,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
   /** 设置页实际读写的文件。deps 不传时用全局默认位（与 loadConfig 同回落） */
   const settingsPath = async (): Promise<string> =>
     (await deps.settingsPath?.()) ?? GLOBAL_CONFIG_PATH
+
+  /** 个人助手配置的路径。deps 不传时用 core 默认位（网关读同一份） */
+  const assistantPath = (): string => deps.assistantPath?.() ?? ASSISTANT_CONFIG_PATH
 
   /** 桌面机器人开关状态：mac=false 时也照发（界面据 mac 决定不显示分区） */
   const postRobotState = (): void =>
@@ -887,7 +973,10 @@ export function createBridge(deps: BridgeDeps): Bridge {
 
   const postSettingsView = (): void => {
     void (async () => {
-      post({ type: 'settings_view', view: await readSettingsView(await settingsPath()) })
+      post({
+        type: 'settings_view',
+        view: await readSettingsView(await settingsPath(), assistantPath()),
+      })
       postGatewayPush()
       postRobotState()
     })()
@@ -916,7 +1005,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
    */
   const writeSettings = async (edit: SettingsEdit): Promise<void> => {
     try {
-      const view = await applySettingsEdit(await settingsPath(), edit)
+      const view = await applySettingsEdit(await settingsPath(), edit, assistantPath())
       models = view.models
       // 当前模型被删/配置首建：显示跟随配置默认。仍有效的选择不动——
       // 「这轮想用哪个」是用户的选择，不因为改了配置就丢
@@ -1023,6 +1112,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
     // 页脚耗时的起点记在宿主：finishTurn 由 webview 的 state 消息驱动，
     // 切走再切回后 hydrate 重建的行没有它——镜像在 fold 时补（见 finally）
     const turnStartedAt = Date.now()
+    // 本轮累计 token 用量：每次 step_finish 相加。收口时以 fold 后基线里
+    // 落盘的 turns.usage 为准（续接轮含上一段），这是无库/读不到时的兜底
+    let turnUsage: TurnUsage | null = null
     running = true
     // user 气泡进镜像（App 本地 append 的，事件流里没有）。见 pendingUsers 注释
     pendingUsers.push({
@@ -1045,11 +1137,16 @@ export function createBridge(deps: BridgeDeps): Bridge {
         replay.push({ ev: agentEv, at })
         if (agentEv.type === 'step_finish') {
           lastContextTokens = agentEv.contextTokens
+          // 倒计时的实时通道：事件到达时刻与 core markResponded 同毫秒级
+          // （它在 yield step_finish 前一行调用）。webview 的 reduce 也用
+          // 同一个 at，两边不会漂
+          lastResponseAt = at
           lastTiming = {
             ...(lastTiming ?? { ttftMs: 0, totalMs: 0 }),
             inputTokens: agentEv.usage.inputTokens,
             outputTokens: agentEv.usage.outputTokens,
           }
+          turnUsage = addTurnUsage(turnUsage, agentEv.usage)
         }
         // 首字/总耗时也要存：只存 step_finish 的话 fold 后切回，底栏显示
         // 「首字 0ms · 总 0ms」（reduce 用 0 垫缺的字段）
@@ -1094,10 +1191,14 @@ export function createBridge(deps: BridgeDeps): Bridge {
         fold(session) // 定稿进基线，重放清零——下次重开从基线起
         foldMs = lap()
         const finishedAt = Date.now()
+        const lastAssistant = baseItems.findLast((i) => i.kind === 'assistant')
+        const storedUsage =
+          lastAssistant?.kind === 'assistant' ? (lastAssistant.usage ?? null) : null
         lastFooter = {
           model: current?.model ?? null,
           finishedAt,
           elapsedMs: finishedAt - turnStartedAt,
+          usage: storedUsage ?? turnUsage,
         }
         baseItems = withFooter(baseItems)
         // 轮跑着时投来、最后一个请求之后才到的任务回调：现在插到末尾
@@ -1257,6 +1358,15 @@ export function createBridge(deps: BridgeDeps): Bridge {
     },
     taskSendFromAgent: (task, text) => tasks.send(task, text, undefined, 'agent'),
     taskSendList: () => tasks.listOverview(),
+    taskCloseFromAgent: async (task, owner) => {
+      const r = await tasks.closeByAgent(task, owner)
+      return r.ok ? null : (r.error ?? '关闭失败')
+    },
+    taskSendByOrigin: (task, text, originFolder) => tasks.sendByOrigin(task, text, originFolder),
+    taskCloseByOrigin: async (task, originFolder) => {
+      const r = await tasks.closeByOrigin(task, originFolder)
+      return r.ok ? null : (r.error ?? '关闭失败')
+    },
     wakeFire: (owner, text) => {
       if (owner === '') {
         void send(text).catch(() => {})
@@ -1296,6 +1406,21 @@ export function createBridge(deps: BridgeDeps): Bridge {
           // 安装走 installRobot（VS Code 自己的 installExtension，错误提示
           // 它已带）。装完重读：installed 变 true，开关接替按钮
           void deps.robot?.install().then(postRobotState, postRobotState)
+          return
+        }
+        case 'gateway_chats': {
+          // 加载我的群：宿主跑 lark-cli chat-list，结果回填（失败也回——
+          // 按钮不能永远停在「加载中」），check 同款 catch 一层防宿主漏
+          void Promise.resolve(deps.assistantChats?.()).then(
+            (r) =>
+              post({
+                type: 'gateway_chats_result',
+                chats: r?.chats ?? [],
+                error: r === undefined ? '宿主未接群列表加载' : r.error,
+              }),
+            (error: unknown) =>
+              post({ type: 'gateway_chats_result', chats: [], error: String(error) }),
+          )
           return
         }
         case 'gateway_check': {
@@ -1366,10 +1491,11 @@ export function createBridge(deps: BridgeDeps): Bridge {
                 return
               }
               const session = await getSession()
-              // 主任务两处：内存 config（下一轮装配即生效——装配点闭包读
-              // 它）+ 盘上的 settings.json（重启后记得）。任务不跟动——
-              // 各自独立，没覆盖过的任务建 session 时自然从盘上读 folder 值
-              session.config.config.memory.summaryInContext = msg.value
+              // 主任务两处：内存 config + 重建装配（精简模式下 system 不拼
+              // 动态索引、摘要/存根过滤，下一轮立即生效）+ 盘上的
+              // settings.json（重启后记得）。任务不跟动——各自独立，没覆盖
+              // 过的任务建 session 时自然从盘上读 folder 值
+              session.setSummaryInContext(msg.value)
               await writeWorkspaceSummaryInContext(deps.folder, msg.value)
               summaryInContext = msg.value
               pushState()
@@ -1421,25 +1547,36 @@ export function createBridge(deps: BridgeDeps): Bridge {
         case 'reflect_panel':
           // 计数是纯 fs 扫描，同步算即可；folder 记忆库按目录（FolderPicker 切换后重取）
           void getSession()
-            .then((s) => {
+            .then(() => {
               post({
                 type: 'memory_data',
-                stats: computeMemoryStats(deps.folder, undefined, s.config.config.memory),
+                stats: computeMemoryStats(deps.folder),
               })
             })
             .catch((e) => post({ type: 'fatal', message: String(e) }))
           return
         case 'reflect_start': {
-          void tasks.dispatch(REFLECT_TASK_BOOK, tasks.ownerOf(msg.from)).then((error) => {
-            // 按钮派的也记：它失败了（没写收尾 event），自动反思照样等满 24h，
-            // 不在下一轮就把它关掉重派
-            if (error === null) recordReflectStart(deps.folder)
-            post({
-              type: 'reflect_result',
-              ok: error === null,
-              ...(error !== null ? { reason: error } : {}),
+          // 手动按钮：附触发原因行（reflect.ts 任务书按它分流——手动跑全套）
+          void tasks
+            .dispatch(
+              `${reflectTaskBook(isAssistant)}\n\n${manualTail('记忆面板按钮')}`,
+              tasks.ownerOf(msg.from),
+            )
+            .then((error) => {
+              // 按钮派的也记 lastStart/startSize（reflect-auto 的防循环基准）；
+              // 失败了也不在下一轮就重派，等索引变大
+              if (error === null)
+                recordReflectStart(
+                  deps.folder,
+                  dynIndexTokens(deps.folder),
+                  isAssistant ? countInboxLines(deps.folder) : undefined,
+                )
+              post({
+                type: 'reflect_result',
+                ok: error === null,
+                ...(error !== null ? { reason: error } : {}),
+              })
             })
-          })
           return
         }
         case 'reflect_reopen': {
@@ -1451,8 +1588,16 @@ export function createBridge(deps: BridgeDeps): Bridge {
               post({ type: 'reflect_result', ok: false, reason: r.error ?? '关闭失败' })
               return
             }
-            const error = await tasks.dispatch(REFLECT_TASK_BOOK, tasks.ownerOf(msg.from))
-            if (error === null) recordReflectStart(deps.folder)
+            const error = await tasks.dispatch(
+              `${reflectTaskBook(isAssistant)}\n\n${manualTail('重开')}`,
+              tasks.ownerOf(msg.from),
+            )
+            if (error === null)
+              recordReflectStart(
+                deps.folder,
+                dynIndexTokens(deps.folder),
+                isAssistant ? countInboxLines(deps.folder) : undefined,
+              )
             post({
               type: 'reflect_result',
               ok: error === null,
@@ -1526,6 +1671,10 @@ export function createBridge(deps: BridgeDeps): Bridge {
                     maxTokens: session.config.request.maxTokens,
                     budget: Number(tail.budget ?? 0),
                     overhead: Number(tail.overhead ?? 0),
+                    userAgents: Number(tail.userAgents ?? 0),
+                    projectAgents: Number(tail.projectAgents ?? 0),
+                    tools: Number(tail.tools ?? 0),
+                    dynIndex: Number(tail.dynIndex ?? 0),
                     cold: Number(tail.cold ?? 0),
                     warm: Number(tail.warm ?? 0),
                     hot: Number(tail.hot ?? 0),

@@ -178,6 +178,35 @@ describe('完成/出错提醒（§5.3）', () => {
     feed.dismiss(key)
     expect(feed.build(folders, away).items).toEqual([])
   })
+
+  it('助手主任务的 done 只提醒末尾带〔待回复〕的——与手机推送同规则（12-11）', () => {
+    // 判据同 gateway-hub.ts pushItems（12-07 拍板）：助手目录、主任务、done、
+    // 末尾精确〔待回复〕（后随换行/空格也算）；不带的空轮一天几百条，不弹
+    const feed = createRobotFeed({ assistantFolder: SC })
+    const f = (t: RobotTaskView, folder = SC): RobotFolderView[] => [
+      { folder, tasks: [t], approvals: [] },
+    ]
+    // a. 助手目录主任务 done、末尾无〔待回复〕 → 不弹
+    expect(feed.build(f(idle(null, done)), away).items).toEqual([])
+    // b. 末尾是〔待回复〕（后面带换行） → 弹
+    const tagged = { at: 1000, end: 'done' as const, text: '两件事要你回：…\n〔待回复〕\n' }
+    expect(feed.build(f(idle(null, tagged)), away).items).toEqual([
+      expect.objectContaining({ kind: 'done', key: `${SC}##1000` }),
+    ])
+    // c. 助手目录主任务 error → 照弹
+    const err = { at: 1500, end: 'error' as const, text: 'API 529' }
+    expect(feed.build(f(idle(null, err)), away).items).toEqual([
+      expect.objectContaining({ kind: 'error' }),
+    ])
+    // d. 助手目录里的分身任务（userTouched）done 无〔待回复〕 → 照弹
+    expect(feed.build(f(idle('调查某事', done, true)), away).items).toEqual([
+      expect.objectContaining({ kind: 'done' }),
+    ])
+    // e. 别的目录 done 无〔待回复〕 → 照弹
+    expect(feed.build(f(idle(null, done), LB), away).items).toEqual([
+      expect.objectContaining({ kind: 'done' }),
+    ])
+  })
 })
 
 describe('总览的任务状态', () => {

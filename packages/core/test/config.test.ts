@@ -55,6 +55,39 @@ describe('config / 基本加载', () => {
     await writeWorkspace({ memory: { agentsMaxTokens: 1024 } })
     expect((await load()).config.memory.agentsMaxTokens).toBe(1024)
   })
+  it('memory.stubTokens/stubSteps 已弃用但写了不炸（2026-12-12 取消存根缓冲带，兼容旧 settings.json）', () => {
+    // 旧配置里写着这两个键的，升级后照常加载——运行时不读取，只是不报
+    // 「未知的配置项」把整个会话顶翻
+    expect(() =>
+      configSchema.parse({ ...MINIMAL, memory: { stubTokens: 16_000, stubSteps: 30 } }),
+    ).not.toThrow()
+  })
+  it('memory 索引分区默认值与旧 demoteBatch 兼容（2026-12-15 固定热区 + 温区保底）', () => {
+    const memory = configSchema.parse(MINIMAL).memory
+    expect(memory).toMatchObject({
+      indexRatio: 0.05,
+      indexMinTokens: 6000,
+      turnBatchTokens: 2000,
+      overflowMergeFactor: 5,
+      hotLeaves: 8,
+      hotTokens: 4200,
+      warmLeaves: 12,
+      warmTokens: 3000,
+    })
+    expect(memory.demoteBatch).toBeUndefined()
+    // 旧配置写着的 demoteBatch 不再读取，但必须通过 strict 校验
+    expect(() => configSchema.parse({ ...MINIMAL, memory: { demoteBatch: 10 } })).not.toThrow()
+  })
+  it('memory.clipOutputHeadChars/clipOutputTailChars 已弃用但写了不炸（2026-12-12 输出整块清空，兼容旧 settings.json）', () => {
+    // 同 stubTokens/stubSteps：方案 C 时代配的「输出头 100 + 尾 100」升级后
+    // 照常加载，运行时不读取
+    expect(() =>
+      configSchema.parse({
+        ...MINIMAL,
+        memory: { clipOutputHeadChars: 100, clipOutputTailChars: 100 },
+      }),
+    ).not.toThrow()
+  })
   it('note 四类型共享预算默认值、比例校验与旧配置兼容', () => {
     expect(configSchema.parse(MINIMAL).memory.noteBudgetTokens).toBe(2100)
     expect(configSchema.parse(MINIMAL).memory.noteRatios).toEqual({
@@ -99,6 +132,49 @@ describe('config / 基本加载', () => {
     const loaded = await load()
     expect(loaded.model.headers).toEqual({ 'X-Route': 'gw' })
     expect(loaded.model.extraBody).toEqual({ providerId: 51 })
+  })
+
+  it('extraBody 允许一层对象（Gemini labels），headers 只允许标量，二层嵌套拒绝', () => {
+    const parsed = configSchema.parse({
+      ...MINIMAL,
+      providers: {
+        p: {
+          ...MINIMAL.providers.p,
+          models: {
+            m: {
+              contextWindow: 1,
+              extraBody: { providerId: 212, labels: { client: 'antigravity-hub' } },
+            },
+          },
+        },
+      },
+    })
+    expect(parsed.providers.p?.models.m?.extraBody).toEqual({
+      providerId: 212,
+      labels: { client: 'antigravity-hub' },
+    })
+    expect(() =>
+      configSchema.parse({
+        ...MINIMAL,
+        providers: {
+          p: {
+            ...MINIMAL.providers.p,
+            models: { m: { contextWindow: 1, extraBody: { labels: { nested: { x: 1 } } } } },
+          },
+        },
+      }),
+    ).toThrow()
+    expect(() =>
+      configSchema.parse({
+        ...MINIMAL,
+        providers: {
+          p: {
+            ...MINIMAL.providers.p,
+            models: { m: { contextWindow: 1, headers: { labels: { client: 'x' } } } },
+          },
+        },
+      }),
+    ).toThrow()
   })
 
   it('没配 headers / extraBody 时是空对象，不是 undefined', async () => {

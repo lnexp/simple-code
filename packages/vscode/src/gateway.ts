@@ -104,6 +104,29 @@ export async function startGateway(
           })
       } else if (msg.type === 'xtask-ack') {
         xAcks.get(msg.ref)?.(msg.ok)
+      } else if (msg.type === 'xsend') {
+        // 跨项目续派（12-12）：助手经网关给自己派出的任务发消息——
+        // manifest.origin 校验在任务中心（tasks.sendByOrigin）
+        const error = panel.taskSendByOrigin(msg.folder, msg.task, msg.text, msg.origin.folder)
+        logRun({ ev: 'gateway_xsend', folder: msg.folder, task: msg.task, ok: error === null })
+        reply({
+          type: 'ack',
+          ref: msg.ref,
+          ok: error === null,
+          ...(error === null ? {} : { reason: error }),
+        })
+      } else if (msg.type === 'xclose') {
+        // 跨项目关闭（12-12）：判据在 tasks.closeByOrigin；close 异步要排空
+        // 摘要，网关侧 deliver 已放宽等待——这里如实等完成再 ack
+        void panel.taskCloseByOrigin(msg.folder, msg.task, msg.origin.folder).then((error) => {
+          logRun({ ev: 'gateway_xclose', folder: msg.folder, task: msg.task, ok: error === null })
+          reply({
+            type: 'ack',
+            ref: msg.ref,
+            ok: error === null,
+            ...(error === null ? {} : { reason: error ?? '关闭失败' }),
+          })
+        })
       } else {
         const ok = panel.gatewayStop(msg.folder, msg.owner)
         logRun({ ev: 'gateway_stop', folder: msg.folder, owner: msg.owner, ok })

@@ -1,6 +1,7 @@
 import type { MemoryStats } from '@simple-code/core'
 import { useEffect } from 'react'
 import type { TaskState } from '../src/protocol.ts'
+import { fmtTok } from './events.ts'
 
 /** 色彩纪律同 ctx-panel（style.ts 顶部硬规则）：全部走 VS Code charts
  *  色变量，换主题自动跟随；回落色只在变量缺失时生效。
@@ -45,11 +46,23 @@ export function MemoryPanel({
           { label: 'principle', color: PRINCIPLE, n: stats.principles.total },
           { label: 'goal', color: GOAL, n: stats.goals.total },
           { label: 'wiki', color: PINK, n: stats.wikis.total },
-          { label: 'event', color: EVENT, n: stats.events.total },
           { label: 'skill', color: TEAL, n: stats.skills },
         ]
   const total = libs.reduce((s, l) => s + l.n, 0)
   const pct = (n: number): number => (total > 0 ? (n / total) * 100 : 0)
+  // 索引水位：stats 是本地估算（未乘校准），超限判定严格大于——与
+  // reflect-auto.ts 的 size > INDEX_LIMIT_TOKENS 完全同源，等于上限不算
+  const indexPct =
+    stats !== null && stats.indexLimit > 0
+      ? Math.round((stats.indexTokens / stats.indexLimit) * 100)
+      : 0
+  const overLimit = stats !== null && stats.indexTokens > stats.indexLimit
+  const indexLine =
+    stats === null
+      ? ''
+      : `动态索引 ${fmtTok(stats.indexTokens)} / ${fmtTok(stats.indexLimit)}（${indexPct}%，${
+          overLimit ? '已超限，下轮自动反思' : `本地估算；超 ${fmtTok(stats.indexLimit)} 自动反思`
+        }）`
 
   const action = running ? (
     <button type="button" className="ctx-compact" disabled>
@@ -124,6 +137,7 @@ export function MemoryPanel({
                 </div>
               ))}
             </div>
+            <div className={overLimit ? 'ctx-hint ctx-hint-warn' : 'ctx-hint'}>{indexLine}</div>
             <div className="ctx-hint">另有 summary {stats.summaries} 份（盘上档案，不进常驻）</div>
             {error !== null && <div className="ctx-hint">{error}</div>}
           </>
@@ -138,6 +152,5 @@ const NOTE = 'var(--vscode-charts-blue, #3794ff)'
 const LESSON = 'var(--vscode-charts-purple, #b180d7)'
 const PRINCIPLE = 'var(--vscode-charts-yellow, #cca700)'
 const GOAL = 'var(--vscode-charts-green, #89d185)'
-const EVENT = 'var(--vscode-charts-orange, #d18616)'
 const TEAL = 'var(--ctx-teal)'
 const PINK = 'var(--ctx-pink)'

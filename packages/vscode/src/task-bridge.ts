@@ -19,6 +19,8 @@ import {
   TASK_PORT_ENV,
   TASK_TOKEN_ENV,
   TASK_TOKEN_HEADER,
+  type TaskCloseRequest,
+  type TaskCloseResponse,
   type TaskDispatchRequest,
   type TaskDispatchResponse,
   type TaskModelEntry,
@@ -39,6 +41,7 @@ type TaskDispatcher = (req: TaskDispatchRequest) => Promise<TaskDispatchResponse
 type TaskModelLister = (req: TaskModelsRequest) => Promise<TaskModelsResponse>
 type TaskSender = (req: TaskSendRequest) => Promise<TaskSendResponse>
 type TaskSendLister = (req: TaskSendListRequest) => Promise<TaskSendListResponse>
+type TaskCloser = (req: TaskCloseRequest) => Promise<TaskCloseResponse>
 type TaskBridgeHandlers = {
   dispatch: TaskDispatcher
   models: TaskModelLister
@@ -46,6 +49,8 @@ type TaskBridgeHandlers = {
   send?: TaskSender
   /** task_send 不带参数 = 列任务（agent 的任务视野） */
   sendList?: TaskSendLister
+  /** task_send --close：派单方关自己派出的任务 */
+  close?: TaskCloser
   /** $SIMPLE_CODE_WAKE 闹钟（loop-interrupt.md §5）：注册宿主层定时器 */
   wake?: (req: WakeRequest) => WakeResponse
 }
@@ -97,7 +102,12 @@ export function createTaskBridge(opts: { token: string } & TaskBridgeHandlers): 
     let root: string | undefined
     const reply = (
       status: number,
-      body: TaskDispatchResponse | TaskModelsResponse | TaskSendResponse | TaskSendListResponse,
+      body:
+        | TaskDispatchResponse
+        | TaskModelsResponse
+        | TaskSendResponse
+        | TaskSendListResponse
+        | TaskCloseResponse,
     ): void => {
       // 被拒的派任务在 agent 那边只是 bin 的一行报错，宿主这边也留一行
       if (!body.ok)
@@ -108,7 +118,11 @@ export function createTaskBridge(opts: { token: string } & TaskBridgeHandlers): 
     // handler 抛错 = 宿主内部错：500，bin 照样拿到一行原因
     const answer = async (
       fn: () => Promise<
-        TaskDispatchResponse | TaskModelsResponse | TaskSendResponse | TaskSendListResponse
+        | TaskDispatchResponse
+        | TaskModelsResponse
+        | TaskSendResponse
+        | TaskSendListResponse
+        | TaskCloseResponse
       >,
     ): Promise<void> => {
       try {
@@ -123,6 +137,7 @@ export function createTaskBridge(opts: { token: string } & TaskBridgeHandlers): 
         req.url !== '/models' &&
         req.url !== '/send' &&
         req.url !== '/send-list' &&
+        req.url !== '/close' &&
         req.url !== '/wake')
     )
       return reply(404, { ok: false, error: '没有这条路由' })
@@ -153,6 +168,16 @@ export function createTaskBridge(opts: { token: string } & TaskBridgeHandlers): 
         if (typeof text !== 'string' || text.trim() === '')
           return reply(400, { ok: false, error: '消息为空' })
         return answer(() => send({ root: dir, task, text }))
+      }
+      if (req.url === '/close') {
+        const { close } = opts
+        if (close === undefined) return reply(404, { ok: false, error: '该宿主不支持关闭任务' })
+        const { task, owner } = parsed
+        if (typeof task !== 'string' || task === '')
+          return reply(400, { ok: false, error: '缺任务名' })
+        if (!validOwner(owner))
+          return reply(400, { ok: false, error: `非法 owner：${String(owner)}` })
+        return answer(() => close({ root: dir, task, owner }))
       }
       if (req.url === '/wake') {
         const { wake } = opts

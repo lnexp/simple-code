@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import net from 'node:net'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 /**
  * "$SIMPLE_CODE_TASK" "<任务书>"  或  "$SIMPLE_CODE_TASK" <<'MD' … MD（stdin）
  * "$SIMPLE_CODE_TASK" --model <名> <<'MD' … MD   指定模型（规则 14，只认 taskModels 里的）
@@ -18,6 +18,7 @@ import { join, resolve } from 'node:path'
  */
 import {
   type CliXReply,
+  normalizeXtaskFolder,
   PARENT_GOAL_BRIEFING,
   TASK_PORT_ENV,
   TASK_TOKEN_ENV,
@@ -47,7 +48,8 @@ async function readStdin(): Promise<string> {
 
 const USAGE =
   `用法："$SIMPLE_CODE_TASK" [--model <名>] [--lean] "<任务书>"，或 "$SIMPLE_CODE_TASK" [--model <名>] <<'MD' … MD。` +
-  `任务书首行当任务名；--goal 读目标模式派单纪律（再 --goal --go 正式派）；"$SIMPLE_CODE_TASK" --models 列出可选模型\n`
+  `任务书首行当任务名；--goal 读目标模式派单纪律（再 --goal --go 正式派）；"$SIMPLE_CODE_TASK" --models 列出可选模型；` +
+  `跨项目派发 "$SIMPLE_CODE_TASK" --folder <绝对路径> [--write]（--write = 用户授意执行，默认只读）\n`
 
 /** 跨项目派发走网关 sock（M2，personal-assistant-m2.md §3.1）。env 覆盖
  *  供测试；生产固定 ~/.simple-code/run/gateway.sock（网关 gateway-main.ts） */
@@ -86,7 +88,7 @@ function askGateway(
   })
 }
 
-/** 拆出 --model <名> / --models / --lean / --help，剩下的是任务书参数。
+/** 拆出 --model <名> / --models / --lean / --write / --help，剩下的是任务书参数。
  *  null = --model 后没跟名字。--help 之外以 -- 开头的裸参（没有值语义的）
  *  一并按用法输出——2026-11-05 实案：模型把 --help 当任务书派了个空任务 */
 export function parseArgs(argv: string[]): {
@@ -97,6 +99,7 @@ export function parseArgs(argv: string[]): {
   lean?: true
   goal?: true
   go?: true
+  write?: true
   help?: true
 } | null {
   const rest: string[] = []
@@ -105,6 +108,7 @@ export function parseArgs(argv: string[]): {
   let lean = false
   let goal = false
   let go = false
+  let write = false
   let list = false
   let help = false
   for (let i = 0; i < argv.length; i++) {
@@ -119,6 +123,7 @@ export function parseArgs(argv: string[]): {
     } else if (a === '--lean') lean = true
     else if (a === '--goal') goal = true
     else if (a === '--go') go = true
+    else if (a === '--write') write = true
     else if (a === '--help' || a === '-h') help = true
     // 认识的 flag 之外的裸 --：按用法输出（防把 --help 这类当任务书派空任务）
     else if (a.startsWith('--') && a !== '--') help = true
@@ -130,6 +135,7 @@ export function parseArgs(argv: string[]): {
     ...(lean ? { lean: true } : {}),
     ...(goal ? { goal: true } : {}),
     ...(go ? { go: true } : {}),
+    ...(write ? { write: true } : {}),
     ...(help ? { help: true } : {}),
     list,
     rest,
@@ -201,6 +207,12 @@ export async function taskMain(
     process.stderr.write('--folder 不与 --goal/--lean 组合。' + USAGE)
     return 3
   }
+  // --write（12-12 拍板）只给跨项目派发分只读/执行两档；本地派任务本来
+  // 就能改文件，写它 = 参数错——防 agent 把它当通用「允许写」标志误用
+  if (args.write === true && args.folder === undefined) {
+    process.stderr.write('--write 只配合 --folder 用（本地派任务本来就能改文件）。' + USAGE)
+    return 3
+  }
   // goal 两段式准入（goal-mode.md）：--goal 首调（不带 --go）不派单，返回
   // 父任务纪律——任务书质量（目标写法/验收标准/awake 时长）在派单那一刻就
   // 定了，纪律必须前置读到
@@ -220,19 +232,14 @@ export async function taskMain(
   const root = rootOf(env, process.cwd())
   // --folder：直连网关派到目标目录（不经本窗口任务桥）
   if (args.folder !== undefined) {
-    // 规范化：~ 展开为 homedir、去末尾斜杠、相对路径按 cwd 解析——网关
-    // 按字符串精确比对窗口目录（gateway-xtask），原样透传会被误判「窗口没开」
-    const expanded =
-      args.folder === '~' || args.folder.startsWith('~/')
-        ? join(homedir(), args.folder.slice(1))
-        : args.folder
-    const folder = resolve(expanded)
+    const folder = normalizeXtaskFolder(args.folder)
     const r = await askGateway(env, {
       type: 'cli-dispatch',
       root,
       folder,
       brief,
       ...(args.model !== undefined ? { model: args.model } : {}),
+      ...(args.write === true ? { write: true } : {}),
     })
     if (typeof r === 'string') {
       process.stderr.write(r)

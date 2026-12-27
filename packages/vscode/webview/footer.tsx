@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { fmtTok, type TurnUsage } from './events.ts'
 
 /**
  * 一轮结束后挂在最后一条 assistant 消息下的元信息条。
@@ -29,6 +30,41 @@ const formatStamp = (at: number): string => {
     date.getMonth() === today.getMonth() &&
     date.getDate() === today.getDate()
   return sameDay ? hhmm : `${date.getMonth() + 1}/${date.getDate()} ${hhmm}`
+}
+
+/**
+ * 页脚的 token 用量与缓存命中率（本轮累计：轮内每次请求的 usage 相加）。
+ * 口径同 core 的 Usage：inputTokens 不含缓存，全部输入 = 未缓存 + 缓存写入
+ * + 缓存命中；命中率 = 缓存命中 ÷ 全部输入。全 0 = 渠道没报 usage，不显示
+ */
+export function UsageFooterItems({ usage }: { usage?: TurnUsage | null | undefined }) {
+  if (usage == null) return null
+  const totalInput = usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens
+  if (totalInput + usage.outputTokens === 0) return null
+  // 向下截断到 1 位小数，不用四舍五入：99.7% 舍成 100% 会把未命中的
+  // 那部分藏掉（整数运算避免 0.29*1000=289.99 这类浮点误差）
+  const hitPct =
+    totalInput === 0 ? null : Math.floor((usage.cacheReadInputTokens * 1000) / totalInput) / 10
+  return (
+    <>
+      <span
+        className="footer-item footer-tokens"
+        title={`本轮累计：输入 ${fmtTok(totalInput)}（未缓存 ${fmtTok(usage.inputTokens)} · 缓存写入 ${fmtTok(usage.cacheCreationInputTokens)} · 缓存命中 ${fmtTok(usage.cacheReadInputTokens)}）· 输出 ${fmtTok(usage.outputTokens)}`}
+      >
+        <i className="codicon codicon-symbol-numeric" aria-hidden />↑{fmtTok(totalInput)} ↓
+        {fmtTok(usage.outputTokens)}
+      </span>
+      {hitPct !== null && (
+        <span
+          className="footer-item footer-cache"
+          title={`缓存命中率 ${hitPct}% = 缓存命中 ${fmtTok(usage.cacheReadInputTokens)} ÷ 全部输入 ${fmtTok(totalInput)}`}
+        >
+          <i className="codicon codicon-pie-chart" aria-hidden />
+          缓存命中 {hitPct}%
+        </span>
+      )}
+    </>
+  )
 }
 
 /**
@@ -67,12 +103,14 @@ export function MessageFooter({
   model,
   elapsedMs,
   finishedAt,
+  usage,
   text,
 }: {
   /** 来自扩展侧的 `state` 消息。session 建起来之前是 null，那时不显示 */
   model: string | null
   elapsedMs: number | undefined
   finishedAt: number
+  usage?: TurnUsage | null | undefined
   text: string
 }) {
   return (
@@ -83,6 +121,7 @@ export function MessageFooter({
           {model}
         </span>
       )}
+      <UsageFooterItems usage={usage} />
       {elapsedMs !== undefined && (
         // 本轮有「处理过程」那一行时，耗时已在那行显示，这里由 CSS 藏掉（style.ts
         // .footer-elapsed）。没有命令的轮没有那一行，耗时只在这里

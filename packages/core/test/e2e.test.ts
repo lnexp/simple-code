@@ -15,11 +15,12 @@ afterEach(async () => {
 const KEY = 'sk-SENTINEL-9f3a'
 
 /**
- * 三个协议各一份真实录制的 SSE。**用 fixture 而不是手写事件**：真实分片会切在
+ * 四个协议各一份真实录制的 SSE。**用 fixture 而不是手写事件**：真实分片会切在
  * JSON 字符串字面量中间，手写的想不到那种切法（CLAUDE.md §6.2）
  */
 const CASES: { protocol: ProtocolName; fixture: string }[] = [
   { protocol: 'anthropic-messages', fixture: 'anthropic-messages.tool-call.sse' },
+  { protocol: 'gemini', fixture: 'gemini.tool-call.sse' },
   { protocol: 'openai-chat', fixture: 'openai-chat.tool-call.sse' },
   { protocol: 'openai-responses', fixture: 'openai-responses.tool-call.sse' },
 ]
@@ -92,6 +93,13 @@ function doneSse(protocol: ProtocolName): string {
       '',
     ].join('\n')
   }
+  if (protocol === 'gemini') {
+    return [
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"做完了"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"totalTokenCount":8}}',
+      '',
+      '',
+    ].join('\n')
+  }
   return [
     'event: response.output_item.added',
     'data: {"type":"response.output_item.added","item":{"id":"msg_1","type":"message"}}',
@@ -136,7 +144,7 @@ async function workspace(protocol: ProtocolName, extra: Record<string, unknown> 
   return { dir, globalPath }
 }
 
-describe('同一段 loop 在三种协议下都能跑', () => {
+describe('同一段 loop 在四种协议下都能跑', () => {
   for (const { protocol, fixture } of CASES) {
     it(`${protocol}：真实 SSE → 执行 bash → 回填历史`, async () => {
       const bytes = await readFixture(fixture)
@@ -167,12 +175,12 @@ describe('同一段 loop 在三种协议下都能跑', () => {
       const roles = session.messages().map((m) => m.role)
       expect(roles).toEqual(['user', 'assistant', 'tool', 'assistant'])
 
-      // 三个协议的收尾轮 wire 格式完全不同，落到 canonical 是同一个形状
+      // 四个协议的收尾轮 wire 格式完全不同，落到 canonical 是同一个形状
       expect(session.messages().at(-1)?.parts).toEqual([{ type: 'text', text: '做完了' }])
     })
   }
 
-  it('三个协议的 URL 与鉴权头各不相同，但 loop 代码是同一份', async () => {
+  it('四个协议的 URL 与鉴权头各不相同，但 loop 代码是同一份', async () => {
     const urls = new Set<string>()
     for (const { protocol, fixture } of CASES) {
       const bytes = await readFixture(fixture)
@@ -194,7 +202,7 @@ describe('同一段 loop 在三种协议下都能跑', () => {
       expect(JSON.stringify(calls[0]?.headers)).toContain(KEY)
       expect(JSON.stringify(calls[0]?.body)).not.toContain(KEY)
     }
-    expect(urls.size).toBe(3)
+    expect(urls.size).toBe(4)
   })
 
   it('openai-responses 每次调用带同一个 prompt_cache_key，换项目目录就换 key', async () => {

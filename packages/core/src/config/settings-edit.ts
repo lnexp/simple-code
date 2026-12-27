@@ -1,6 +1,11 @@
 import { readFile } from 'node:fs/promises'
 import { type ParseError, parse } from 'jsonc-parser'
 import { PROTOCOL_NAMES } from '../llm/registry.ts'
+import {
+  type AssistantFormView,
+  type EditAssistantOp,
+  readAssistantForm,
+} from './assistant-form.ts'
 import type { ModelRef } from './load.ts'
 import { SIDE_EFFORTS, type SideEffort } from './schema.ts'
 
@@ -53,8 +58,11 @@ export type SettingsView = {
   defaultRef: { provider: string; model: string } | null
   visionModel: SideModelView | null
   summaryModel: SideModelView | null
-  /** null = 没写 recall.mode（走默认 shadow） */
+  /** null = 没写 recall.mode（走默认 on，2026-12-09 起动作联想默认开） */
   recallMode: 'on' | 'off' | 'shadow' | null
+  /** 个人助手分区（~/.simple-code/assistant/config.json 的投影）。null =
+   *  宿主没接这份文件（测试）→ 分区不显示 */
+  assistant: AssistantFormView | null
   providers: SettingsProviderView[]
   /** 与 listModels 同口径的拍平清单，bridge 直接喂 state.models */
   models: ModelRef[]
@@ -105,8 +113,11 @@ export type SettingsEdit =
       key: 'visionModel' | 'summaryModel'
       value: SideModelView | null
     }
-  /** 记忆线索开关：off 是删键回默认 shadow，不是写 "off" */
+  /** 记忆线索开关：两向都写显式 mode——默认已是 on，关掉删键等于拨回开 */
   | { op: 'setRecall'; on: boolean }
+  /** 个人助手配置（不在 settings.json，单独的 assistant/config.json）：带哪个
+   *  字段改哪个，宿主逐字段校验后写 */
+  | EditAssistantOp
 
 // ---------------------------------------------------------------- 读视图
 
@@ -175,6 +186,7 @@ const emptyView = (path: string): SettingsView => ({
   visionModel: null,
   summaryModel: null,
   recallMode: null,
+  assistant: null,
   providers: [],
   models: [],
   protocols: [...PROTOCOL_NAMES],
@@ -182,7 +194,10 @@ const emptyView = (path: string): SettingsView => ({
 })
 
 /** 读出设置页视图。**不抛**——所有失败都折进 view.error，页面自己有兜底态 */
-export async function readSettingsView(path: string): Promise<SettingsView> {
+export async function readSettingsView(
+  path: string,
+  assistantPath?: string,
+): Promise<SettingsView> {
   let text: string
   try {
     text = await readFile(path, 'utf8')
@@ -205,6 +220,7 @@ export async function readSettingsView(path: string): Promise<SettingsView> {
     summaryModel: refOf(asObject(root.memory).summaryModel, root.provider),
     recallMode:
       rawRecall === 'on' || rawRecall === 'off' || rawRecall === 'shadow' ? rawRecall : null,
+    assistant: assistantPath === undefined ? null : await readAssistantForm(assistantPath),
     providers,
     models,
   }

@@ -1,5 +1,6 @@
 import type { Protocol, ProtocolName } from './protocol.ts'
 import { anthropicMessages } from './protocols/anthropic-messages.ts'
+import { gemini } from './protocols/gemini.ts'
 import { openaiChat } from './protocols/openai-chat.ts'
 import { openaiResponses } from './protocols/openai-responses.ts'
 
@@ -10,6 +11,7 @@ import { openaiResponses } from './protocols/openai-responses.ts'
  */
 const REGISTRY: Record<ProtocolName, Protocol> = {
   'anthropic-messages': anthropicMessages,
+  gemini,
   'openai-chat': openaiChat,
   'openai-responses': openaiResponses,
 }

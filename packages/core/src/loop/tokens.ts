@@ -1,4 +1,4 @@
-import type { Part, Usage } from '../llm/types.ts'
+import type { Part, TurnUsage, Usage } from '../llm/types.ts'
 
 /**
  * **必须三者相加**（实测确证，design.md 附录 A）。只读 inputTokens 会把
@@ -13,6 +13,16 @@ export function totalInputTokens(usage: Usage): number {
 
 /** 一次请求的完整开销，用来判断离窗口上限还有多远 */
 export const totalTokens = (usage: Usage): number => totalInputTokens(usage) + usage.outputTokens
+
+/** 把一次请求的 usage 累进一轮的合计。返回新对象，不改入参 */
+export function addTurnUsage(acc: TurnUsage | null, usage: Usage): TurnUsage {
+  return {
+    inputTokens: (acc?.inputTokens ?? 0) + usage.inputTokens,
+    outputTokens: (acc?.outputTokens ?? 0) + usage.outputTokens,
+    cacheCreationInputTokens: (acc?.cacheCreationInputTokens ?? 0) + usage.cacheCreationInputTokens,
+    cacheReadInputTokens: (acc?.cacheReadInputTokens ?? 0) + usage.cacheReadInputTokens,
+  }
+}
 
 /**
  * 输入还能占多少 token。**窗口不等于能装的输入量**——输出要在同一个窗口里

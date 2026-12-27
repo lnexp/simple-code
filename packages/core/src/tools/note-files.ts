@@ -18,6 +18,12 @@ export type NoteFile = {
   issue?: string
 }
 
+/** 引用边界：前后都不是名字字符（小写、数字、连字符），防 `review-x`
+ *  误命中正文里更长的 `review-x-v2` 前缀段。dyn-index 的可达性检查同款
+ *  （§5 整词匹配：`recall-cue-noise-demo` 在场不算 `recall` 在场）。 */
+export const nameBoundary = (name: string): RegExp =>
+  new RegExp(`(?<![a-z0-9-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9-])`)
+
 export function parseNoteType(value: string): NoteType {
   if (NOTE_TYPES.includes(value as NoteType)) return value as NoteType
   throw new Error(`未知 note 类型：${value}。可用：${NOTE_TYPES.join('、')}`)

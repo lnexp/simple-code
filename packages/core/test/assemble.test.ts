@@ -163,43 +163,43 @@ describe('分辨率梯度：热区展开正文，其余只给键', () => {
   const many = (n: number): Summary[] =>
     Array.from({ length: n }, (_, i) => summary({ id: i + 1, coversFrom: i + 1, coversTo: i + 1 }))
 
-  it('**攒满一批才降级**——每轮降一个的话 ③ 每轮都变，缓存永远只到 ②', () => {
-    // §4.7 硬约束一。③ 按时间排序，降级动的是最前面那几条，它后面的 KV 缓存
-    // 全部失效。所以热区条数在 hotLeaves 和 hotLeaves+batch-1 之间来回，
-    // **不是恒等于 hotLeaves**——恒等于它正是那个每轮破缓存的实现
-    const opts = { hotLeaves: 2, batch: 10 }
+  it('**固定保留最新 hotLeaves 条**——不再攒批摆动', () => {
+    const opts = { hotLeaves: 2 }
     const size = (n: number) => hotSummaryIds(many(n), opts).size
 
-    // 攒的过程中一条都不降：11 条里 11 条都是热的
     expect(size(2)).toBe(2)
-    expect(size(11)).toBe(11)
-    // 第 12 条到了，一次降 10 条
+    expect(size(5)).toBe(2)
+    expect(size(11)).toBe(2)
     expect(size(12)).toBe(2)
-    expect(size(13)).toBe(3)
+  })
+
+  it('hotTokens 是硬上限：从最老的开始退出，最新一条超限则热区为空', () => {
+    const opts = { hotLeaves: 3, hotTokens: 10, tokenOf: (s: Summary) => (s.id === 5 ? 6 : 4) }
+    // 最新 5、4 两条共 10；再加第 3 条就超了
+    expect([...hotSummaryIds(many(5), opts)].sort((a, b) => a - b)).toEqual([4, 5])
+    expect(hotSummaryIds(many(5), { hotLeaves: 3, hotTokens: 5, tokenOf: () => 6 }).size).toBe(0)
   })
 
   it('**降的是最老的那批，留下的是最新的**', () => {
     // 反过来的话「最近几轮记得更细」变成「最早几轮记得更细」，不报错，
     // 只是模型对刚发生的事反而更模糊
-    const hot = hotSummaryIds(many(12), { hotLeaves: 2, batch: 10 })
+    const hot = hotSummaryIds(many(12), { hotLeaves: 2 })
     expect([...hot].sort((a, b) => a - b)).toEqual([11, 12])
   })
 
   it('**乱序传进来也按 covers 排**——热区靠顺序定义，顺序错了降级点就随机了', () => {
     const shuffled = [...many(12)].reverse()
-    expect([...hotSummaryIds(shuffled, { hotLeaves: 2, batch: 10 })].sort((a, b) => a - b)).toEqual(
-      [11, 12],
-    )
+    expect([...hotSummaryIds(shuffled, { hotLeaves: 2 })].sort((a, b) => a - b)).toEqual([11, 12])
   })
 
   it('对照：上层摘要不算热区——它本来就是一行路由', () => {
     const rows = [...many(3), summary({ id: 99, coversFrom: 1, coversTo: 3, level: 1 })]
-    expect(hotSummaryIds(rows, { hotLeaves: 2, batch: 10 }).has(99)).toBe(false)
+    expect(hotSummaryIds(rows, { hotLeaves: 2 }).has(99)).toBe(false)
   })
 
   it('对照：没生效的不算热区', () => {
     const rows = [summary({ id: 1, coversFrom: 1, coversTo: 1, inContext: false })]
-    expect(hotSummaryIds(rows, { hotLeaves: 2, batch: 10 }).size).toBe(0)
+    expect(hotSummaryIds(rows, { hotLeaves: 2 }).size).toBe(0)
   })
 
   it('**热区那条带正文，温区那条只有键**', () => {
@@ -215,8 +215,8 @@ describe('分辨率梯度：热区展开正文，其余只给键', () => {
   describe('emittedSummaries：热区窗口只数真正渲染的行', () => {
     // 2026-09-23 真机回归（某项目，prefix-break 12:54:38）：
     // 11 条可见 L0 + 1 条被遮住的在场行。开库修复把被遮住的行翻成离场，
-    // 消息一条没变（241→241），旧口径的在场数却从 12 跨到 11、越过
-    // demoteBatch 的降级线——热区边界跳一整批，第 23 条摘要从键变正文
+    // 消息一条没变（241→241），旧口径的在场数却从 12 跨到 11，会推动
+    // 热区边界；emittedSummaries 口径下窗口不动
     const rows = (shadowedInContext: boolean): Summary[] => [
       ...Array.from({ length: 11 }, (_, i) =>
         summary({ id: i + 1, coversFrom: i + 1, coversTo: i + 1 }),
@@ -232,14 +232,11 @@ describe('分辨率梯度：热区展开正文，其余只给键', () => {
     })
 
     it('被遮住的行翻转 in_context，热区窗口不动', () => {
-      const opts = { hotLeaves: 2, batch: 10 }
+      const opts = { hotLeaves: 2 }
       const before = hotSummaryIds(emittedSummaries([], rows(true)), opts)
       const after = hotSummaryIds(emittedSummaries([], rows(false)), opts)
       expect(after).toEqual(before)
-      // 对照：旧口径（数全部在场行）确实会被这一翻推动——12 条降 10 条留 2，
-      // 11 条全热，边界跳一整批
-      expect(hotSummaryIds(rows(true), opts).size).toBe(2)
-      expect(hotSummaryIds(rows(false), opts).size).toBe(11)
+      expect([...after].sort((a, b) => a - b)).toEqual([10, 11])
     })
   })
 

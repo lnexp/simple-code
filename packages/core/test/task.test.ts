@@ -9,6 +9,7 @@
  * - 迁移：老库登记段，老任务的段与「已拉」照旧
  */
 
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -210,6 +211,27 @@ describe('合回（规则 4）', () => {
     expect(existsSync(join(dir, '.simple-code', 'tasks', `${m.owner}.json`))).toBe(false)
   })
 
+  it('关闭合回：任务段里停车过的根行照样覆盖内容，拷到主干后解除停车', async () => {
+    const dir = await workspace()
+    const m = createTask(dir, '停车关')
+    const t = openStore(dir, { task: scopeOf(m) })
+    runTurn(t, [], '任务问', '任务答')
+    const own = stepsOf(dir, m.owner)
+    summarizeAll(t, own, '任')
+    const parkedRow = t.summaries().find((s) => s.text === `任摘要${own[0]}`)
+    expect(parkedRow).toBeDefined()
+    expect(t.parkSummary(parkedRow?.id ?? 0)).toBe(true)
+    t.close()
+    flipTaskLive(dir, m.owner)
+    finalizeTask(dir, m.owner)
+    const main = openStore(dir)
+    expect(main.mergeSegments()).toBe(own.length)
+    const trunkRows = main.trunk().summaries()
+    expect(texts(trunkRows)).toEqual(own.map((s) => `任摘要${s}`))
+    expect(trunkRows.every((s) => s.parked !== true)).toBe(true)
+    main.close()
+  })
+
   it('关闭：删掉它的拉段记录（开场从主干复制的）；主干与在开任务的不动（对照）', async () => {
     const dir = await workspace()
     openStore(dir).close() // 建库
@@ -323,6 +345,38 @@ describe('拉摘要（规则 5）', () => {
     expect(pulled.every((s) => s.inContext && s.owner === null)).toBe(true) // 复制成自己的、在场
     expect(main.pullPending()).toBe(false) // 拉过一次就不再拉
     expect(main.pullSegments()).toBe(0)
+    main.close()
+  })
+
+  it('源行还没激活（archive_path NULL）：补算的叶子路径用源段 owner 的 @hash，不是主任务空路径', async () => {
+    const dir = await workspace()
+    const m = createTask(dir, 'A')
+    const t = openStore(dir, { task: scopeOf(m) })
+    runTurn(t, [], 'A 问', 'A 答')
+    for (const s of stepsOf(dir, m.owner))
+      t.addSummary({
+        level: 0,
+        coversFrom: s,
+        coversTo: s,
+        name: 'A名',
+        text: `A摘要${s}`,
+        status: 'ready',
+        inContext: false, // 没进过场 → archive_path 一直是 NULL
+        supersededBy: null,
+        head: 'A头',
+        archivePath: null,
+      })
+    t.close()
+    flipTaskLive(dir, m.owner)
+    finalizeTask(dir, m.owner)
+
+    const main = openStore(dir)
+    main.beginTurn({ model: 'p/m', effort: null })
+    expect(main.pullSegments()).toBe(2)
+    const pulled = main.summaries().filter((s) => s.text.startsWith('A摘要'))
+    const tag = `@${createHash('sha1').update(m.owner).digest('hex').slice(0, 8)}.md`
+    expect(pulled).toHaveLength(2)
+    expect(pulled.every((s) => (s.archivePath ?? '').endsWith(tag))).toBe(true)
     main.close()
   })
 
@@ -625,6 +679,26 @@ describe('开任务（规则 7）', () => {
     main.close()
   })
 
+  it('开任务不复制停车的主干行（停车行只是任务内的临时兜底，不进新任务）', async () => {
+    const dir = await workspace()
+    const main = openStore(dir)
+    const ml: Message[] = []
+    runTurn(main, ml, '老问', '老答')
+    summarizeAll(main, stepsOf(dir, null), '老')
+    fillSegment(main)
+    runTurn(main, ml, '新段的问', '新段的答')
+    main.mergeSegments()
+    const trunk = main.trunk()
+    const rows = trunk.summaries()
+    expect(rows).toHaveLength(2)
+    expect(trunk.parkSummary(rows[0]?.id ?? 0)).toBe(true)
+    const m = createTask(dir, '新任务')
+    const t = openStore(dir, { task: scopeOf(m) })
+    expect(texts(t.summaries())).toEqual(['老摘要2'])
+    t.close()
+    main.close()
+  })
+
   it('登记父任务：parent + callback=pending 写进 manifest；不传就没有（对照）', async () => {
     const dir = await workspace()
     const a = createTask(dir, '派的', { parent: '' })
@@ -833,7 +907,13 @@ describe('真 session：前缀与主干（规则 5、10）', () => {
   it('主干：合回的段拷进来，超配额就合并且立即生效；新任务拿到合并后的那条', async () => {
     const { getSession } = await import('../src/session/session.ts')
     const dir = await workspace()
-    const globalPath = await settings(dir, { mergeFactor: 2, indexRatio: 0.0001 })
+    const globalPath = await settings(dir, {
+      mergeFactor: 2,
+      indexRatio: 0.0001,
+      indexMinTokens: 0,
+      hotLeaves: 0,
+      warmLeaves: 0,
+    })
     // 合并请求走摘要连接（fetchImpl），回一条带标记的文本
     const mergeFetch = (async () =>
       new Response(
@@ -1202,5 +1282,272 @@ describe('goal 模式（goal-mode.md）', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('任务关闭段内收口（consolidateForClose，2026-12-18）', () => {
+  const settings = async (
+    dir: string,
+    memory: Record<string, unknown> = {},
+    extra: Record<string, unknown> = {},
+  ): Promise<string> => {
+    const globalPath = join(dir, 'settings.json')
+    await writeFile(
+      globalPath,
+      JSON.stringify({
+        ...extra,
+        provider: 'p',
+        model: 'm',
+        providers: {
+          p: {
+            protocol: 'anthropic-messages',
+            baseUrl: 'https://example.invalid',
+            apiKey: 'k',
+            models: { m: { contextWindow: 100_000 } },
+          },
+        },
+        memory: { idleSummarizeDelayMs: 0, ...memory },
+      }),
+      'utf8',
+    )
+    return globalPath
+  }
+  const stream = (() =>
+    (async function* () {
+      yield { type: 'text_start' } as never
+      yield { type: 'text_delta', text: '答' } as never
+      yield { type: 'text_end' } as never
+      yield {
+        type: 'finish',
+        reason: 'stop',
+        usage: {
+          inputTokens: 1,
+          outputTokens: 1,
+          cacheCreationInputTokens: 0,
+          cacheReadInputTokens: 0,
+          reasoningTokens: 0,
+        },
+      } as never
+    })()) as never
+
+  const mergeResp = () =>
+    new Response(
+      [
+        'event: message_start',
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}',
+        '',
+        'event: content_block_start',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        '',
+        'event: content_block_delta',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"任务收口冷节点：完整覆盖全部子步骤"}}',
+        '',
+        'event: content_block_stop',
+        'data: {"type":"content_block_stop","index":0}',
+        '',
+        'event: message_delta',
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}',
+        '',
+        'event: message_stop',
+        'data: {"type":"message_stop"}',
+        '',
+        '',
+      ].join('\n'),
+      { status: 200 },
+    )
+
+  it('段内 ≥2 条未进场 L0 → 收口成 1 条 L1，补齐 @ownerhash 叶子路径，拉段后进冷区', async () => {
+    const { getSession } = await import('../src/session/session.ts')
+    const { renderSummary } = await import('../src/loop/assemble.ts')
+    const dir = await workspace()
+    const globalPath = await settings(dir, { mergeFactor: 10 })
+    const m = createTask(dir, '多步任务')
+    const tStore = openStore(dir, { task: scopeOf(m) })
+    const msgs: Message[] = []
+    runTurn(tStore, msgs, '问1', '答1')
+    runTurn(tStore, msgs, '问2', '答2')
+    const ids = stepsOf(dir, m.owner)
+    expect(ids.length).toBeGreaterThanOrEqual(4)
+    // 故意留 head=null, archivePath=null（真实关闭排空后 L0 未激活的形态）
+    for (const id of ids) {
+      tStore.addSummary({
+        level: 0,
+        coversFrom: id,
+        coversTo: id,
+        name: '',
+        text: `步骤${id}摘要`,
+        status: 'ready',
+        inContext: false,
+        supersededBy: null,
+        head: null,
+        archivePath: null,
+      })
+    }
+    tStore.close()
+
+    let fetchCalls = 0
+    const taskSess = await getSession(dir, {
+      skipLock: true,
+      globalPath,
+      task: scopeOf(m),
+      env: {},
+      stream,
+      fetchImpl: (async () => {
+        fetchCalls++
+        return mergeResp()
+      }) as unknown as typeof fetch,
+    } as never)
+    const merged = await taskSess.consolidateForClose?.()
+    expect(merged).toBe(1)
+    expect(fetchCalls).toBe(1)
+    await taskSess.close()
+
+    finalizeTask(dir, m.owner)
+    const main = openStore(dir)
+    main.mergeSegments()
+    expect(main.pullSegments()).toBe(1) // 主任务只拉到 1 条 L1，不再灌 4 条裸 L0
+    const pulled = main.inContextSummaries()
+    expect(pulled).toHaveLength(1)
+    expect(pulled[0]?.level).toBe(1)
+    expect(pulled[0]?.head).toBeTruthy()
+    const hash = createHash('sha1').update(m.owner).digest('hex').slice(0, 8)
+    const paths = (pulled[0]?.archivePath ?? '').split('\n').filter(Boolean)
+    expect(paths).toHaveLength(ids.length)
+    expect(paths.every((p) => p.includes(`@${hash}.md`))).toBe(true)
+    // 渲染形态带「（共 N 个）」→ regions.ts 归类到冷区，不污染温区
+    expect(renderSummary(pulled[0]!)).toContain(`（共 ${ids.length} 个）`)
+    main.close()
+  })
+
+  it('收口时合并请求抛错 → 不抛出、不阻断关闭（返回 0）', async () => {
+    const { getSession } = await import('../src/session/session.ts')
+    const dir = await workspace()
+    const globalPath = await settings(
+      dir,
+      { mergeFactor: 10 },
+      { loop: { retry: { maxAttempts: 1, initialDelayMs: 1 } } },
+    )
+    const m = createTask(dir, '模型不通任务')
+    const tStore = openStore(dir, { task: scopeOf(m) })
+    const msgs: Message[] = []
+    runTurn(tStore, msgs, '问1', '答1')
+    runTurn(tStore, msgs, '问2', '答2')
+    const ids = stepsOf(dir, m.owner)
+    for (const id of ids) {
+      tStore.addSummary({
+        level: 0,
+        coversFrom: id,
+        coversTo: id,
+        name: '',
+        text: `步骤${id}摘要`,
+        status: 'ready',
+        inContext: false,
+        supersededBy: null,
+        head: null,
+        archivePath: null,
+      })
+    }
+    tStore.close()
+
+    const taskSess = await getSession(dir, {
+      skipLock: true,
+      globalPath,
+      task: scopeOf(m),
+      env: {},
+      stream,
+      fetchImpl: (async () => {
+        throw new Error('network down')
+      }) as unknown as typeof fetch,
+    } as never)
+    // 修复前这里抛出（副模型重试用尽），关闭流程只能失败重试
+    await expect(taskSess.consolidateForClose?.()).resolves.toBe(0)
+    await taskSess.close()
+  })
+
+  it('对照：段内只有 1 条 L0 不调模型；超 mergeFactor 时级联收成 1 条 L2', async () => {
+    const { getSession } = await import('../src/session/session.ts')
+    const dir = await workspace()
+    const globalPath = await settings(dir, { mergeFactor: 3 })
+
+    // 案例 A：段内 1 条 L0 → 0 次合并
+    const m1 = createTask(dir, '单条任务')
+    const s1 = openStore(dir, { task: scopeOf(m1) })
+    runTurn(s1, [], '一问', '一答')
+    const ids1 = stepsOf(dir, m1.owner)
+    s1.addSummary({
+      level: 0,
+      coversFrom: ids1[0]!,
+      coversTo: ids1.at(-1)!,
+      name: '',
+      text: '唯一摘要',
+      status: 'ready',
+      inContext: false,
+      supersededBy: null,
+      head: null,
+      archivePath: null,
+    })
+    s1.close()
+    let calls = 0
+    const sess1 = await getSession(dir, {
+      skipLock: true,
+      globalPath,
+      task: scopeOf(m1),
+      env: {},
+      stream,
+      fetchImpl: (async () => {
+        calls++
+        return mergeResp()
+      }) as unknown as typeof fetch,
+    } as never)
+    expect(await sess1.consolidateForClose?.()).toBe(0)
+    expect(calls).toBe(0)
+    await sess1.close()
+
+    // 案例 B：段内 5 条 L0、mergeFactor=3 → 先合前 3 条成 L1，再与余 2 条合成 1 条 L2
+    const m2 = createTask(dir, '五条任务')
+    const s2 = openStore(dir, { task: scopeOf(m2) })
+    const msgs2: Message[] = []
+    for (let i = 0; i < 3; i++) runTurn(s2, msgs2, `问${i}`, `答${i}`)
+    const ids2 = stepsOf(dir, m2.owner)
+    expect(ids2.length).toBeGreaterThanOrEqual(5)
+    for (const id of ids2.slice(0, 5)) {
+      s2.addSummary({
+        level: 0,
+        coversFrom: id,
+        coversTo: id,
+        name: '',
+        text: `L0-${id}`,
+        status: 'ready',
+        inContext: false,
+        supersededBy: null,
+        head: null,
+        archivePath: null,
+      })
+    }
+    s2.close()
+    const sess2 = await getSession(dir, {
+      skipLock: true,
+      globalPath,
+      task: scopeOf(m2),
+      env: {},
+      stream,
+      fetchImpl: (async () => {
+        calls++
+        return mergeResp()
+      }) as unknown as typeof fetch,
+    } as never)
+    expect(await sess2.consolidateForClose?.()).toBe(2)
+    expect(calls).toBe(2)
+    await sess2.close()
+    finalizeTask(dir, m2.owner)
+    const main = openStore(dir)
+    main.mergeSegments()
+    const trunkRows = main
+      .trunk()
+      .summaries()
+      .filter((r) => r.coversFrom === ids2[0])
+    expect(trunkRows).toHaveLength(1)
+    expect(trunkRows[0]?.level).toBe(2)
+    main.close()
   })
 })

@@ -477,6 +477,34 @@ describe('历史分页（historyPage）', () => {
     reopened.close()
   })
 
+  it('finishTurn 落盘 usage：turnsInfo/historyPage 带出，缺省保留已有值', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    const t1 = store.beginTurn({ model: 'p/m1', effort: null })
+    store.save([userSays('问'), assistantSays('答')])
+    const usage = {
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheCreationInputTokens: 30,
+      cacheReadInputTokens: 700,
+    }
+    store.finishTurn(t1, 1000, 'done', { usage })
+    const t2 = store.beginTurn({ model: 'p/m1', effort: null })
+    store.finishTurn(t2, 10, 'done') // 没给 usage：没跑成请求的轮
+    expect(store.turnsInfo([t1, t2]).get(t1)?.usage).toEqual(usage)
+    expect(store.turnsInfo([t2]).get(t2)?.usage).toBeNull()
+    // 续写（或调用方没传）不清掉库里已有的合计
+    store.finishTurn(t1, 500, 'done')
+    expect(store.turnsInfo([t1]).get(t1)?.usage).toEqual(usage)
+    store.unload([0, 1])
+    store.close()
+
+    const reopened = openStore(dir)
+    const page = reopened.historyPage(null, 10)
+    expect(page.rows.map((r) => r.usage)).toEqual([usage, usage])
+    reopened.close()
+  })
+
   it('第一页从最新 unloaded 起往上翻，返回正序，next 指向下一页', async () => {
     const dir = await workspace()
     const store = openStore(dir)
@@ -997,7 +1025,7 @@ describe('摘要（3b-1）', () => {
     store.beginTurn({ model: 'p/m', effort: null })
     store.save([userSays('问一'), assistantSays('答一'), userSays('问二')])
 
-    const first = store.nextSegmentToSummarize(1_000_000, null)
+    const first = store.nextSegmentToSummarize(1_000_000, null, 0)
     expect(first).not.toBeNull() // 前提：本来就有候选
     store.addSummary(
       draft({
@@ -1008,11 +1036,11 @@ describe('摘要（3b-1）', () => {
       }),
     )
     // 卡住期间这一段被那行盖着，挑不到（挑得到就是在重复摘同一段）
-    expect(store.nextSegmentToSummarize(1_000_000, null)?.from).not.toBe(first?.from)
+    expect(store.nextSegmentToSummarize(1_000_000, null, 0)?.from).not.toBe(first?.from)
 
     store = reopen(dir, store)
 
-    expect(store.nextSegmentToSummarize(1_000_000, null)?.from).toBe(first?.from)
+    expect(store.nextSegmentToSummarize(1_000_000, null, 0)?.from).toBe(first?.from)
     store.close()
   })
 
@@ -1028,7 +1056,7 @@ describe('摘要（3b-1）', () => {
     store.beginTurn({ model: 'p/m', effort: null })
     store.save([userSays('问一'), assistantSays('答一'), userSays('问二'), assistantSays('答二')])
 
-    const first = store.nextSegmentToSummarize(1_000_000, null)
+    const first = store.nextSegmentToSummarize(1_000_000, null, 0)
     expect(first).not.toBeNull() // 前提：本来就有候选
     store.addSummary(
       draft({ coversFrom: first?.from ?? 0, coversTo: first?.to ?? 0, inContext: false }),
@@ -1037,14 +1065,14 @@ describe('摘要（3b-1）', () => {
       draft({ coversFrom: 10_000_000_000, coversTo: 20_000_000_000, inContext: false }),
     )
 
-    const second = store.nextSegmentToSummarize(1_000_000, null)
+    const second = store.nextSegmentToSummarize(1_000_000, null, 0)
     expect(second).not.toBeNull()
     expect(second?.turn).not.toBe(first?.turn)
     // 对照组：两轮都盖住 → 没有候选
     store.addSummary(
       draft({ coversFrom: second?.from ?? 0, coversTo: second?.to ?? 0, inContext: false }),
     )
-    expect(store.nextSegmentToSummarize(1_000_000, null)).toBeNull()
+    expect(store.nextSegmentToSummarize(1_000_000, null, 0)).toBeNull()
     store.close()
   })
 
@@ -1058,14 +1086,14 @@ describe('摘要（3b-1）', () => {
     store.beginTurn({ model: 'p/m', effort: null })
     store.save([userSays('问一'), assistantSays('答一'), userSays('问二'), assistantSays('答二')])
 
-    const first = store.nextSegmentToSummarize(1_000_000, null)
+    const first = store.nextSegmentToSummarize(1_000_000, null, 0)
     store.addSummary(
       draft({ level: 1, coversFrom: first?.from ?? 0, coversTo: 20_000_000_000, inContext: false }),
     )
     store.addSummary(
       draft({ coversFrom: first?.from ?? 0, coversTo: first?.to ?? 0, inContext: false }),
     )
-    expect(store.nextSegmentToSummarize(1_000_000, null)).toBeNull()
+    expect(store.nextSegmentToSummarize(1_000_000, null, 0)).toBeNull()
     store.close()
   })
 
@@ -1353,7 +1381,7 @@ describe('摘要候选优先给还占着 context 的 turn', () => {
     store.close()
 
     const reopened = openStore(dir)
-    const segment = reopened.nextSegmentToSummarize(1_000_000, null)
+    const segment = reopened.nextSegmentToSummarize(1_000_000, null, 0)
     expect(segment).not.toBeNull()
 
     // **判据是「有没有 live 行」，不是 unloaded 标志。** 两者不等价：真实库里
@@ -1389,7 +1417,7 @@ describe('摘要候选优先给还占着 context 的 turn', () => {
     const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare')
     let sql: string | undefined
     try {
-      store.nextSegmentToSummarize(1_000_000, null)
+      store.nextSegmentToSummarize(1_000_000, null, 0)
       // 先取再还原：mockRestore 会连记下的调用一起清掉
       sql = prepare.mock.calls.map(([text]) => text).find((text) => text.includes('holds_context'))
     } finally {
@@ -1408,7 +1436,9 @@ describe('摘要候选优先给还占着 context 的 turn', () => {
     // （COVERING，索引内定位 owner+state，一样不回表）——本意是「不逐 step
     // 回表读消息行」，两种走法都满足
     expect(plan).toMatch(/SEARCH m2 USING (COVERING )?INDEX messages_(live|restore)/)
-    expect(plan).not.toMatch(/CORRELATED/)
+    // 2026-12-16 空 step 排除从 JOIN + GROUP BY 改成 EXISTS：相关子查询只走
+    // messages_step 覆盖索引（命中第一条即停），同样不回表
+    expect(plan).toMatch(/SEARCH m USING COVERING INDEX messages_step/)
   })
 })
 
@@ -1592,7 +1622,7 @@ describe('一次性压实积压（compactLegacyBacklog）', () => {
     expect(new Set(steps.filter((s) => s.turn_id === t1).map((s) => s.id)).size).toBeGreaterThan(1)
 
     // turn 2 在跑：候选是**整个 turn 1**，一段盖住它全部的 step
-    const segment = store.nextSegmentToSummarize(1_000_000, t2)
+    const segment = store.nextSegmentToSummarize(1_000_000, t2, 0)
     const inT1 = steps.filter((s) => s.turn_id === t1).map((s) => s.id)
     expect(segment?.turn).toBe(t1)
     expect(segment?.from).toBe(Math.min(...inT1))
@@ -1615,7 +1645,7 @@ describe('一次性压实积压（compactLegacyBacklog）', () => {
     // 跑着的时候够不着；空闲下来就够得着
     const whileRunning: number[] = []
     for (
-      let seg = store.nextSegmentToSummarize(1_000_000, last), guard = 0;
+      let seg = store.nextSegmentToSummarize(1_000_000, last, 0), guard = 0;
       seg && guard < 5;
       guard++
     ) {
@@ -1632,16 +1662,16 @@ describe('一次性压实积压（compactLegacyBacklog）', () => {
         head: null,
         archivePath: null,
       })
-      seg = store.nextSegmentToSummarize(1_000_000, last)
+      seg = store.nextSegmentToSummarize(1_000_000, last, 0)
     }
     expect(whileRunning).not.toContain(last) // 前提：跑着的时候确实排除了它
-    expect(store.nextSegmentToSummarize(1_000_000, null)?.turn).toBe(last)
+    expect(store.nextSegmentToSummarize(1_000_000, null, 0)?.turn).toBe(last)
 
     store.close()
   })
 
   it('**在跑的长轮：中间攒满的段先摘，开头那段（含提问）和末尾那截等轮末**', async () => {
-    // 2026-11-13 真项目 task-ets47u：一轮跑 79 分钟 428 步，整轮不当候选，
+    // 2026-11-13 真项目长任务：一轮跑 79 分钟 428 步，整轮不当候选，
     // 中途压缩卸下的 362 条存根一条 L0 都没有，挂到下一次压缩（51k，设计
     // 16k；note long-turn-l0-lag-stub-pileup）
     const dir = await workspace()
@@ -1670,10 +1700,10 @@ describe('一次性压实积压（compactLegacyBacklog）', () => {
       })
     const drain = (active: number | null) => {
       const out: [number, number][] = []
-      for (let seg = store.nextSegmentToSummarize(budget, active); seg && out.length < 9; ) {
+      for (let seg = store.nextSegmentToSummarize(budget, active, 0); seg && out.length < 9; ) {
         out.push([seg.from, seg.to])
         cover(seg)
-        seg = store.nextSegmentToSummarize(budget, active)
+        seg = store.nextSegmentToSummarize(budget, active, 0)
       }
       return out
     }
@@ -1708,7 +1738,7 @@ describe('一次性压实积压（compactLegacyBacklog）', () => {
     const remaining: number[] = []
     const seen = new Set<number>()
     for (;;) {
-      const segment = store.nextSegmentToSummarize(1_000_000, null)
+      const segment = store.nextSegmentToSummarize(1_000_000, null, 0)
       if (segment === null || seen.has(segment.from)) break
       seen.add(segment.from)
       remaining.push(segment.from)
@@ -1851,12 +1881,36 @@ describe('regions.jsonl：四个区的诊断记录（提案 §13）', () => {
     const store = openStore(dir)
 
     store.recordRegions(
-      { overhead: 900, cold: 40, warm: 100, hot: 160, stub: 1_200, floor: 2_000, live: 18_000 },
+      {
+        overhead: 900,
+        userAgents: 0,
+        projectAgents: 0,
+        tools: 0,
+        dynIndex: 0,
+        cold: 40,
+        warm: 100,
+        hot: 160,
+        stub: 1_200,
+        floor: 2_000,
+        live: 18_000,
+      },
       238_000,
       26_000,
     )
     store.recordRegions(
-      { overhead: 900, cold: 40, warm: 110, hot: 170, stub: 1_300, floor: 2_000, live: 19_000 },
+      {
+        overhead: 900,
+        userAgents: 0,
+        projectAgents: 0,
+        tools: 0,
+        dynIndex: 0,
+        cold: 40,
+        warm: 110,
+        hot: 170,
+        stub: 1_300,
+        floor: 2_000,
+        live: 19_000,
+      },
       238_000,
       null,
     )
@@ -1883,17 +1937,53 @@ describe('regions.jsonl：四个区的诊断记录（提案 §13）', () => {
 
     // 主任务和任务交错写（真实时序：两边并发跑，谁装配请求谁追加）
     main.recordRegions(
-      { overhead: 900, cold: 40, warm: 100, hot: 160, stub: 1_200, floor: 2_000, live: 137_000 },
+      {
+        overhead: 900,
+        userAgents: 0,
+        projectAgents: 0,
+        tools: 0,
+        dynIndex: 0,
+        cold: 40,
+        warm: 100,
+        hot: 160,
+        stub: 1_200,
+        floor: 2_000,
+        live: 137_000,
+      },
       238_000,
       null,
     )
     task.recordRegions(
-      { overhead: 900, cold: 40, warm: 100, hot: 160, stub: 1_200, floor: 2_000, live: 30_000 },
+      {
+        overhead: 900,
+        userAgents: 0,
+        projectAgents: 0,
+        tools: 0,
+        dynIndex: 0,
+        cold: 40,
+        warm: 100,
+        hot: 160,
+        stub: 1_200,
+        floor: 2_000,
+        live: 30_000,
+      },
       238_000,
       null,
     )
     main.recordRegions(
-      { overhead: 900, cold: 40, warm: 110, hot: 170, stub: 1_300, floor: 2_000, live: 138_000 },
+      {
+        overhead: 900,
+        userAgents: 0,
+        projectAgents: 0,
+        tools: 0,
+        dynIndex: 0,
+        cold: 40,
+        warm: 110,
+        hot: 170,
+        stub: 1_300,
+        floor: 2_000,
+        live: 138_000,
+      },
       238_000,
       null,
     )
@@ -1998,5 +2088,132 @@ describe('预算基线按模型隔离（usage_baseline.model，2026-11-30）', (
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('小 turn 攒批（nextSegmentToSummarize）', () => {
+  const pair = (label: string, fill: number) => ({
+    user: userSays(`${label}${'甲'.repeat(fill)}`),
+    assistant: assistantSays(`答${'乙'.repeat(fill)}`),
+  })
+  const pairTokens = (p: { user: Message; assistant: Message }): number =>
+    estimateMessageTokens(p.user.parts) + estimateMessageTokens(p.assistant.parts)
+  const saveTurn = (store: Store, history: Message[], p: { user: Message; assistant: Message }) => {
+    const turn = store.beginTurn({ model: 'p/m', effort: null })
+    history.push(p.user, p.assistant)
+    store.save(history)
+    return turn
+  }
+  const turnRange = (dir: string, turn: number) => {
+    const ids = stepIdsOf(dir)
+      .filter((s) => s.turn_id === turn)
+      .map((s) => s.id)
+    return { from: Math.min(...ids), to: Math.max(...ids) }
+  }
+  const coverAll = (store: Store, segment: { from: number; to: number }) => {
+    store.addSummary({
+      level: 0,
+      coversFrom: segment.from,
+      coversTo: segment.to,
+      name: '',
+      text: 'x',
+      status: 'ready',
+      inContext: false,
+      supersededBy: null,
+      head: null,
+      archivePath: null,
+    })
+  }
+
+  it('默认 2000：连续小 turn 按整轮向后攒，加下一轮会超上限就先收尾（不切 turn）', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    const history: Message[] = []
+    const pairs = Array.from({ length: 3 }, (_, i) => pair(`问题${i}`, 350))
+    const turns = pairs.map((p) => saveTurn(store, history, p))
+    const per = pairTokens(pairs[0]!)
+    expect(per * 2).toBeLessThanOrEqual(2_000) // 前提：两轮装得下
+    expect(per * 3).toBeGreaterThan(2_000) // 前提：第三轮加进去会超
+    const ranges = turns.map((t) => turnRange(dir, t))
+
+    const first = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(first).toEqual({ from: ranges[0]!.from, to: ranges[1]!.to, turn: turns[0] })
+    coverAll(store, first!)
+    const second = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(second).toEqual({ from: ranges[2]!.from, to: ranges[2]!.to, turn: turns[2] })
+    coverAll(store, second!)
+    expect(store.nextSegmentToSummarize(16_000, null, 2_000)).toBeNull()
+    store.close()
+  })
+
+  it('最多 8 轮：token 远未到上限也停在 8 轮，剩下的下一次接着攒', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    const history: Message[] = []
+    const turns = Array.from({ length: 10 }, (_, i) => {
+      return saveTurn(store, history, pair(`轮${i}`, 5))
+    })
+    const ranges = turns.map((t) => turnRange(dir, t))
+
+    const first = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(first).toEqual({ from: ranges[0]!.from, to: ranges[7]!.to, turn: turns[0] })
+    const coveredTurns = stepIdsOf(dir).filter((s) => s.id >= first!.from && s.id <= first!.to)
+    expect(new Set(coveredTurns.map((s) => s.turn_id)).size).toBe(8)
+    coverAll(store, first!)
+
+    const second = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(second).toEqual({ from: ranges[8]!.from, to: ranges[9]!.to, turn: turns[8] })
+    coverAll(store, second!)
+    expect(store.nextSegmentToSummarize(16_000, null, 2_000)).toBeNull()
+    store.close()
+  })
+
+  it('下一轮是大 turn 不并入小批；大 turn 自己整轮走 segmentTokens，不被攒批阈值切', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    const history: Message[] = []
+    const small = pair('小', 100)
+    const big = pair('大', 2_500)
+    const turns = [saveTurn(store, history, small), saveTurn(store, history, big)]
+    const ranges = turns.map((t) => turnRange(dir, t))
+    expect(pairTokens(big)).toBeGreaterThan(2_000) // 前提：确实是大 turn
+    expect(pairTokens(big)).toBeLessThan(16_000) // 前提：单段预算装得下整轮
+
+    const first = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(first).toEqual({ from: ranges[0]!.from, to: ranges[0]!.to, turn: turns[0] })
+    coverAll(store, first!)
+    const bigSeg = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(bigSeg).toEqual({ from: ranges[1]!.from, to: ranges[1]!.to, turn: turns[1] })
+    store.close()
+  })
+
+  it('正在跑/可能续的 openTurn 不并入小批', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    const history: Message[] = []
+    const turns = Array.from({ length: 3 }, (_, i) => saveTurn(store, history, pair(`问${i}`, 5)))
+    const ranges = turns.map((t) => turnRange(dir, t))
+
+    const first = store.nextSegmentToSummarize(16_000, turns[2]!, 2_000)
+    expect(first).toEqual({ from: ranges[0]!.from, to: ranges[1]!.to, turn: turns[0] })
+    coverAll(store, first!)
+    expect(store.nextSegmentToSummarize(16_000, turns[2]!, 2_000)).toBeNull()
+    store.close()
+  })
+
+  it('不跨已覆盖的 turn：攒批停在覆盖段前，覆盖后的下一轮单独成段', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    const history: Message[] = []
+    const turns = Array.from({ length: 3 }, (_, i) => saveTurn(store, history, pair(`问${i}`, 5)))
+    const ranges = turns.map((t) => turnRange(dir, t))
+    coverAll(store, ranges[1]!)
+
+    const first = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(first).toEqual({ from: ranges[0]!.from, to: ranges[0]!.to, turn: turns[0] })
+    coverAll(store, first!)
+    const third = store.nextSegmentToSummarize(16_000, null, 2_000)
+    expect(third).toEqual({ from: ranges[2]!.from, to: ranges[2]!.to, turn: turns[2] })
+    store.close()
   })
 })

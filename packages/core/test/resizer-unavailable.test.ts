@@ -13,4 +13,21 @@ describe('resizer 不可用时', () => {
     const [msg] = await resizeImageParts([{ role: 'user', parts: [part] }])
     expect(msg?.parts[0]).toBe(part)
   })
+
+  it('总量超线时仍按总预算降级最老的图（不依赖 photon）', async () => {
+    const { resizeImageParts } = await import('../src/llm/resizer')
+    const huge = 'A'.repeat(41 * 1024 * 1024)
+    const big = { type: 'image' as const, data: huge, mimeType: 'image/png' }
+    const small = { type: 'image' as const, data: 'AAAA', mimeType: 'image/png' }
+    const messages = [
+      { role: 'user' as const, parts: [big] },
+      { role: 'user' as const, parts: [small] },
+    ]
+    const out = await resizeImageParts(messages)
+    expect(out[0]?.parts[0]).toEqual({
+      type: 'text',
+      text: '[图片已省略：单次请求体积超过上限]',
+    })
+    expect(out[1]).toBe(messages[1])
+  })
 })

@@ -1,7 +1,7 @@
 import type { LLMEvent, SSEMessage } from './events.ts'
 import type { Request } from './types.ts'
 
-export type ProtocolName = 'anthropic-messages' | 'openai-chat' | 'openai-responses'
+export type ProtocolName = 'anthropic-messages' | 'openai-chat' | 'openai-responses' | 'gemini'
 
 /** config 解析后交给协议层的东西。协议层不认识 config 的结构 */
 export type ProviderContext = {
@@ -15,11 +15,18 @@ export type ProviderContext = {
    * 私有约定刻进协议层。
    */
   headers?: Passthrough
-  extraBody?: Passthrough
+  extraBody?: BodyFields
 }
 
 /** 透传字段。只允许标量，理由见 config/schema.ts 的 passthrough */
-export type Passthrough = Record<string, string | number | boolean>
+type Scalar = string | number | boolean
+export type Passthrough = Record<string, Scalar>
+
+/**
+ * 请求体透传允许一层对象：Gemini 的 labels 是嵌套对象，网关还会带
+ * providerId 这类标量。配置 schema 与这里保持同一形状；请求头仍只允许标量
+ */
+export type BodyFields = Record<string, Scalar | Record<string, Scalar>>
 
 /**
  * 协议自己的头 + 用户加的头。**用户的在后，同名时覆盖协议的。**
@@ -47,10 +54,21 @@ export function mergeHeaders(
  * 跟 headers 相反，这里不许覆盖：`model` / `stream` / `messages` 是协议的骨架，
  * 被覆盖之后的现象极难排查——比如 `stream: false` 塞进来，流式读取会一直等到
  * 空闲超时才报错，看起来像网络问题。想换模型改 `model` 字段，不走这条路。
+ *
+ * 两边同名且都是对象时合并一层，子键仍是协议的优先：Gemini 的 temperature
+ * 只能放在 generationConfig 里，整条覆盖会把用户写的静默丢掉
  */
-export function mergeBody<T extends object>(own: T, extra?: Passthrough): T & Passthrough {
-  return { ...(extra ?? {}), ...own }
+export function mergeBody<T extends object>(own: T, extra?: BodyFields): T & BodyFields {
+  const merged: Record<string, unknown> = { ...(extra ?? {}), ...own }
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    const mine = merged[key]
+    if (isObject(value) && isObject(mine) && mine !== value) merged[key] = { ...value, ...mine }
+  }
+  return merged as T & BodyFields
 }
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
 
 export type ErrorKind =
   | 'auth'

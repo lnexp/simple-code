@@ -75,7 +75,9 @@ const MIGRATION = 'cleanup-write-amplification'
  * 的，在真库副本上开库当场 `Bad escaped character in JSON`——**副本先跑这
  * 一步不能省**，直接上真库就是 6 天的会话历史带着一行坏 JSON 再也开不起来。
  */
-const TRAILING_NOTICES = /(?:\n(?:# )?\[已卸载，完整内容见 [^\]]*\])+$/
+// 三种形态（unload.ts isStubbed 同款）：2026-12-12 起的极简版不挂路径，
+// 之前两代挂路径（带/不带 `#`）
+const TRAILING_NOTICES = /(?:\n#? ?\[已卸载(?:，完整内容见 [^\]]*)?\])+$/
 
 /** 结尾那串通知里只留最后一个——它指向最近一次卸载写的归档路径 */
 function keepLastNotice(text: string): string {

@@ -1,11 +1,11 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Session } from '@simple-code/core'
 import { logRun, MissingConfigError } from '@simple-code/core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBridge } from '../src/bridge.ts'
-import type { GatewayCheck, ToHost, ToWebview } from '../src/protocol.ts'
+import type { GatewayChats, GatewayCheck, ToHost, ToWebview } from '../src/protocol.ts'
 
 vi.mock('@simple-code/core', async (original) => ({
   ...(await original<typeof import('@simple-code/core')>()),
@@ -21,10 +21,13 @@ vi.mock('@simple-code/core', async (original) => ({
 
 let dir = ''
 let path = ''
+let assistantPath = ''
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'simple-code-bridge-settings-'))
   path = join(dir, 'settings.json')
+  assistantPath = join(dir, 'assistant', 'config.json')
+  await mkdir(join(dir, 'assistant'), { recursive: true })
 })
 afterEach(() => rm(dir, { recursive: true, force: true }))
 
@@ -65,6 +68,7 @@ const fakeSession = (): Session =>
     close: vi.fn(async () => {}),
     messages: () => [],
     historyRowsWindowed: () => ({ rows: [], floor: null }),
+    lastResponseAt: () => null,
     fold: () => {},
     bgSnapshot: () => [],
     summarizeIdle: vi.fn(async () => {}),
@@ -81,6 +85,7 @@ function harness(
     toggle: (on: boolean) => Promise<void>
     install: () => Promise<void>
   },
+  assistantChats?: () => Promise<GatewayChats>,
 ) {
   const posted: ToWebview[] = []
   const openedFiles: string[] = []
@@ -97,9 +102,12 @@ function harness(
     saveChoice: () => {},
     clearChoice: () => {},
     settingsPath: async () => path,
+    // assistantPath 必须注临时目录：bridge 的默认是真实 ~/.simple-code
+    assistantPath: () => assistantPath,
     ...(gatewayPush ? { gatewayPush } : {}),
     ...(gatewayLark ? { gatewayLark } : {}),
     ...(robot ? { robot } : {}),
+    ...(assistantChats ? { assistantChats } : {}),
   })
   const handle = (msg: ToHost): void => bridge.handle(msg)
   const waitFor = async (pred: (msg: ToWebview) => boolean, ms = 1000): Promise<void> => {
@@ -375,5 +383,118 @@ describe('bridge / 首开分支（缺配置）', () => {
     handle({ type: 'ready' })
     await waitFor((m) => m.type === 'fatal')
     expect(posted.some((m) => m.type === 'settings_view')).toBe(false)
+  })
+})
+
+/** 个人助手分区的接线：harness 默认把 assistantPath 指进临时目录（bridge
+ *  不传时默认落真实用户目录，测试不能碰那个） */
+function harnessWithChats(chats: () => Promise<GatewayChats>) {
+  return harness(undefined, undefined, undefined, undefined, chats)
+}
+
+describe('bridge / 个人助手分区', () => {
+  it('settings_get：view.assistant 投影 assistantPath 指的文件', async () => {
+    await writeFile(path, JSON.stringify(SAMPLE))
+    await writeFile(
+      assistantPath,
+      JSON.stringify({ enabled: true, folder: '/Users/u/Code/assistant' }),
+    )
+    const { posted, handle, waitFor } = harness()
+    handle({ type: 'ready' })
+    await waitFor((m) => m.type === 'hydrate')
+    handle({ type: 'settings_get' })
+    await waitFor((m) => m.type === 'settings_view')
+    const view = posted.find((m) => m.type === 'settings_view')
+    expect(view).toMatchObject({
+      view: { assistant: { enabled: true, folder: '/Users/u/Code/assistant' } },
+    })
+  })
+
+  it('settings_write editAssistant：写到 assistant 文件（新建 600）、settings.json 原样、回 ok 带新视图', async () => {
+    await writeFile(path, JSON.stringify(SAMPLE))
+    const { posted, handle, waitFor } = harness()
+    handle({ type: 'ready' })
+    await waitFor((m) => m.type === 'hydrate')
+    handle({
+      type: 'settings_write',
+      edit: {
+        op: 'editAssistant',
+        enabled: true,
+        folder: '/Users/u/Code/assistant',
+        hours: { start: '09:00', end: '22:00' },
+        workdays: [1, 2, 3, 4, 5],
+        groupWhitelist: ['oc_abc123'],
+        groupMaxMembers: 30,
+        pollMinutes: 5,
+      },
+    })
+    await waitFor((m) => m.type === 'settings_result' && m.ok)
+    const j = JSON.parse(await readFile(assistantPath, 'utf8')) as Record<string, unknown>
+    expect(j).toMatchObject({ enabled: true, folder: '/Users/u/Code/assistant' })
+    expect((await stat(assistantPath)).mode & 0o777).toBe(0o600)
+    // settings.json 没被牵动；回执视图带新 assistant 段
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(SAMPLE)
+    const r = posted.find((m) => m.type === 'settings_result')
+    expect(r).toMatchObject({ view: { assistant: { enabled: true } } })
+  })
+
+  it('settings_write editAssistant 校验失败：ok:false 带原因，不写文件', async () => {
+    await writeFile(path, JSON.stringify(SAMPLE))
+    const { posted, handle, waitFor } = harness()
+    handle({ type: 'ready' })
+    await waitFor((m) => m.type === 'hydrate')
+    handle({
+      type: 'settings_write',
+      edit: { op: 'editAssistant', hours: { start: '25:00', end: '22:00' } },
+    })
+    await waitFor((m) => m.type === 'settings_result' && !m.ok)
+    const r = posted.find((m) => m.type === 'settings_result')
+    if (r !== undefined && r.type === 'settings_result') expect(r.error).toContain('HH:MM')
+    expect(await readFile(assistantPath, 'utf8').catch(() => 'ENOENT')).toBe('ENOENT')
+  })
+
+  it('gateway_chats：宿主跑列表回 gateway_chats_result；没接/抛异常都回带 error 的结果', async () => {
+    await writeFile(path, JSON.stringify(SAMPLE))
+    const ok = harness()
+    ok.handle({ type: 'ready' })
+    await ok.waitFor((m) => m.type === 'hydrate')
+    ok.handle({ type: 'gateway_chats' })
+    await ok.waitFor((m) => m.type === 'gateway_chats_result')
+    // 没接 assistantChats（测试宿主）：chats 空带错误，按钮不能停在「加载中」
+    const miss = ok.posted.find((m) => m.type === 'gateway_chats_result')
+    if (miss !== undefined && miss.type === 'gateway_chats_result') {
+      expect(miss.chats).toEqual([])
+      expect(miss.error).toBeTruthy()
+    }
+
+    const loaded = harnessWithChats(async () => ({
+      chats: [
+        { id: 'oc_12345678', name: '示例群' },
+        { id: 'oc_87654321', name: '项目群' },
+      ],
+      error: null,
+    }))
+    loaded.handle({ type: 'ready' })
+    await loaded.waitFor((m) => m.type === 'hydrate')
+    loaded.handle({ type: 'gateway_chats' })
+    await loaded.waitFor((m) => m.type === 'gateway_chats_result')
+    expect(loaded.posted.find((m) => m.type === 'gateway_chats_result')).toEqual({
+      type: 'gateway_chats_result',
+      chats: [
+        { id: 'oc_12345678', name: '示例群' },
+        { id: 'oc_87654321', name: '项目群' },
+      ],
+      error: null,
+    })
+
+    const bad = harnessWithChats(() => Promise.reject(new Error('spawn ENOENT')))
+    bad.handle({ type: 'ready' })
+    await bad.waitFor((m) => m.type === 'hydrate')
+    bad.handle({ type: 'gateway_chats' })
+    await bad.waitFor((m) => m.type === 'gateway_chats_result')
+    expect(bad.posted.find((m) => m.type === 'gateway_chats_result')).toMatchObject({
+      chats: [],
+      error: 'Error: spawn ENOENT',
+    })
   })
 })

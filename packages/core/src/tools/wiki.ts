@@ -1,70 +1,58 @@
 /**
- * wiki 词条（note 第五类型，`.simple-code/notes/wiki/`）的目录页、过时提示与检查。
+ * wiki 词条（note 第五类型，`.simple-code/notes/wiki/`）的目录检查与过时提示。
  *
- * 词条由反思任务维护（reflect.ts 任务书）：一个机制一条、原地改写；目录页
- * index.md 按大块分组、每条一行，全文常驻 system prompt。不走 note 的 LRU
- * 索引：词条和普通记录挤同一份额度时，排在后面的被挤出，主任务就不知道
- * 有这条（2026-11-13 用户定：回到 t21615/t21627 的设计——独立类型 + 目录页，
- * 推翻 t21629 的「general 加 wiki- 前缀」，那次改动没单独请用户定）。
+ * 词条由反思任务维护（reflect.ts 任务书）：一个机制一条、原地改写；词条
+ * 目录常驻在动态记忆索引（.simple-code/index.md）的「## wiki 目录」节
+ * （2026-12-08 起，取代原 notes/wiki/index.md 目录页——文件与整页注入一并
+ * 退役，数据保留在盘上不再读写）。
  *
  * 检查只提示、不拦截：read 只报本条的，NOTE lint / write 与 APPLY_PATCH
  * 改到词条目录时报全部。
  */
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { readDynIndex } from './dyn-index.ts'
 import type { NoteFile } from './note-files.ts'
 
 export const WIKI_INDEX_NAME = 'index'
 export const WIKI_SECTIONS = ['现在怎么工作', '为什么这样', '坑', '没解决的'] as const
 export type WikiProblem = { entries: string[]; text: string }
 
-const indexPath = (root: string): string =>
-  join(root, '.simple-code', 'notes', 'wiki', `${WIKI_INDEX_NAME}.md`)
-
-function readIndex(root: string): string | null {
-  try {
-    return readFileSync(indexPath(root), 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw error
-  }
+/** 动态记忆索引「## wiki 目录」节的正文（词条目录的现行载体） */
+function wikiSection(root: string): string {
+  const lines = (readDynIndex(root) ?? '').split('\n')
+  const at = lines.indexOf('## wiki 目录')
+  if (at < 0) return ''
+  const end = lines.findIndex((l, i) => i > at && /^## /.test(l))
+  return lines.slice(at + 1, end < 0 ? undefined : end).join('\n')
 }
 
-/** system prompt 的目录段；没有目录页 = 没有段 */
-export function wikiIndexSection(root: string): string | null {
-  const text = readIndex(root)?.trim()
-  if (!text) return null
-  // 目录页用 ## 分组；嵌进 notes 段要降一级，否则和「## note 普通记录」同级
-  return `## wiki 词条目录（--type wiki；一个机制一条，反思维护，read 时提示是否过时）\n${text.replace(/^(#{1,5}) /gm, '#$1 ')}`
-}
-
-/** 目录页里每个列表项开头的名字（`- name — …` 或 `- [[name]] — …`） */
+/** 目录节里每个列表项开头的名字（`- name — …` 或 `- [[name]] — …`） */
 function listedNames(index: string): string[] {
   return [...index.matchAll(/^\s*[-*]\s+(?:\[\[)?([a-z0-9\u4e00-\u9fff-]+)/gm)].map((m) => m[1]!)
 }
 
-/** 目录页列着的词条名——常驻的是目录页，「可见」按它算（memory-stats.ts） */
-export function wikiListed(root: string): Set<string> {
-  return new Set(listedNames(readIndex(root) ?? ''))
-}
-
 function indexProblems(root: string, entries: NoteFile[], live: NoteFile[]): WikiProblem[] {
-  const index = readIndex(root)
-  if (index === null)
+  const section = wikiSection(root)
+  if (section.trim() === '')
     return live.length
-      ? [{ entries: [], text: `缺目录页 ${indexPath(root)}，${live.length} 个词条不在目录里` }]
+      ? [
+          {
+            entries: [],
+            text: `动态记忆索引缺「## wiki 目录」节或该节是空的，${live.length} 个词条没列`,
+          },
+        ]
       : []
-  const listed = new Set(listedNames(index))
+  const listed = new Set(listedNames(section))
   const byName = new Map(entries.map((e) => [e.name, e]))
   const out = live
     .filter((e) => !listed.has(e.name))
-    .map((e) => ({ entries: [e.name], text: `index.md 没列 ${e.name}` }))
+    .map((e) => ({ entries: [e.name], text: `wiki 目录没列 ${e.name}` }))
   for (const name of listed) {
     const entry = byName.get(name)
-    if (!entry) out.push({ entries: [], text: `index.md 列了不存在的词条 ${name}` })
+    if (!entry) out.push({ entries: [], text: `wiki 目录列了不存在的词条 ${name}` })
     else if (entry.meta.status === 'superseded')
-      out.push({ entries: [name], text: `index.md 仍列着已作废的 ${name}` })
+      out.push({ entries: [name], text: `wiki 目录仍列着已作废的 ${name}` })
   }
   return out
 }

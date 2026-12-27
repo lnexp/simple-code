@@ -17,7 +17,7 @@ export type Nav =
   | { view: 'provider'; provider: string }
 
 /** 列表形态左栏的分区（settings-list.tsx SECTIONS） */
-export type Section = 'models' | 'vision' | 'summary' | 'recall' | 'push' | 'robot'
+export type Section = 'models' | 'vision' | 'summary' | 'recall' | 'push' | 'assistant' | 'robot'
 
 /** 桌面机器人分区状态（robot_state 推来）。null = 还没推/非 mac，分区不显示 */
 export type RobotState = { installed: boolean; on: boolean } | null

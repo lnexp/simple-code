@@ -25,6 +25,21 @@ const fmtInterval = (ms: number | null): string => {
  * vscode.ts 的 post/协议类型，保持依赖单向（见 tsconfig.webview.json 注释） */
 export type ImageRef = { data: string; mimeType: string }
 
+/** 一轮累计 token 用量（core 的 TurnUsage 同构；webview 不依赖 core） */
+export type TurnUsage = {
+  inputTokens: number
+  outputTokens: number
+  cacheCreationInputTokens: number
+  cacheReadInputTokens: number
+}
+
+const addTurnUsage = (acc: TurnUsage | null, usage: TurnUsage): TurnUsage => ({
+  inputTokens: (acc?.inputTokens ?? 0) + usage.inputTokens,
+  outputTokens: (acc?.outputTokens ?? 0) + usage.outputTokens,
+  cacheCreationInputTokens: (acc?.cacheCreationInputTokens ?? 0) + usage.cacheCreationInputTokens,
+  cacheReadInputTokens: (acc?.cacheReadInputTokens ?? 0) + usage.cacheReadInputTokens,
+})
+
 export type ChatItem =
   | {
       kind: 'user'
@@ -50,6 +65,8 @@ export type ChatItem =
       elapsedMs?: number
       /** 本轮结束时的模型（provider/name）。切换模型不会改写已完成的轮次 */
       model?: string | null
+      /** 本轮累计 token 用量（每次 step_finish 相加）。渠道没报时是全 0 */
+      usage?: TurnUsage | null
     }
   | {
       kind: 'reasoning'
@@ -121,11 +138,31 @@ export type ChatView = {
    */
   turnStartedAt: number | null
   /**
+   * 本轮累计 token 用量：step_finish 的 usage 逐步相加，finishTurn 挂到
+   * 末条 assistant（页脚）后置回 null。不进 items 是因为页脚只在轮末出现，
+   * 而累加要跨轮内所有 step
+   */
+  turnUsage: TurnUsage | null
+  /**
    * 跑着时发的插话，core 还没投进历史（等 `input_delivered`）。画在全部条目
    * 之后、不进 splitTurns：投递前到的回答排在它前面，与库里的顺序一致
    * （2026-10-31 真机：当场进 items 的话回答排到它后面，reload 又反过来）
    */
   queued: SingleItem[]
+  /**
+   * 缓存寿命的计时起点（底栏「缓存 N 分」）：
+   * 上次 step_finish 到达宿主的墙钟，与 core markResponded 同一时刻。
+   * 实时由 reduce 的 step_finish 维护；切回/重载由 hydrate 的 cacheAnchorAt
+   * 恢复（宿主读 session getter）。null = 本会话还没响应过，倒计时不渲染
+   */
+  cacheAnchorAt: number | null
+  /**
+   * 当前 step（一次 LLM 请求）在 items 里的起点下标。step_finish 时重置为
+   * 新的 items.length；穿插的历史分页 prepend / hydrate 由各自入口校正。
+   * 只服务一件事：判断「本步有没有工具调用」——正文尾巴错流时把第二段
+   * reasoning 接到正文展示的条件之一（joinTailReasoning）
+   */
+  stepStart: number
 }
 
 export const emptyView = (): ChatView => ({
@@ -133,7 +170,10 @@ export const emptyView = (): ChatView => ({
   lastTiming: null,
   contextTokens: 0,
   turnStartedAt: null,
+  turnUsage: null,
   queued: [],
+  cacheAnchorAt: null,
+  stepStart: 0,
 })
 
 /** 毫秒 → 人话：843ms / 1s / 8.4s（一位小数去尾零） */
@@ -201,10 +241,12 @@ export function reduce(view: ChatView, agentEv: AgentEvent, now: number): ChatVi
         endedAt: now,
       }))
 
-    case 'restart':
-      // 请求整个重发了，本轮已经吐的作废。**必须真的删掉**——留着的话
+    case 'restart': // 请求整个重发了，本轮已经吐的作废。**必须真的删掉**——留着的话
       // 第二次的文本会拼在后面，同一段话出现两遍（events.ts 的注释）
-      return { ...view, items: dropTrailingAssistant(view.items) }
+      {
+        const items = dropTrailingAssistant(view.items)
+        return { ...view, items, stepStart: Math.min(view.stepStart, items.length) }
+      }
 
     case 'unloaded': {
       // 文案按触发原因分开（方案 A）：budget 才真的是「接近上限」；
@@ -217,20 +259,32 @@ export function reduce(view: ChatView, agentEv: AgentEvent, now: number): ChatVi
           ? `距上次响应 ${fmtInterval(agentEv.sinceMs)}，缓存已过期、横竖全价，顺手把最早的 ${agentEv.count} 条归档了，之后基数更小`
           : agentEv.reason === 'force'
             ? `超出模型上限，紧急归档 ${agentEv.count} 条（含最近上下文）`
-            : `上下文接近上限，最早的 ${agentEv.count} 条已归档到磁盘，模型需要时会自己读回来`
+            : agentEv.reason === 'merge'
+              ? agentEv.count > 0
+                ? `后台摘要已合并生效，顺手把最早的 ${agentEv.count} 条归档到磁盘`
+                : '后台摘要已合并生效，上下文已精简'
+              : `上下文接近上限，最早的 ${agentEv.count} 条已归档到磁盘，模型需要时会自己读回来`
       return append(view, { kind: 'notice', text })
     }
 
-    case 'step_finish':
+    case 'step_finish': {
+      // 正文尾巴错流：本步无工具、尾部是「正文 → 第二段思考」的 R-C-R 才拼
+      const items = joinTailReasoning(view.items, view.stepStart)
       return {
         ...view,
+        items,
+        // 本步结束——下一步的起点（joinTailReasoning 的「本步」窗口）
+        stepStart: items.length,
         contextTokens: agentEv.contextTokens,
+        cacheAnchorAt: now,
         lastTiming: {
           ...(view.lastTiming ?? { ttftMs: 0, totalMs: 0 }),
           inputTokens: agentEv.usage.inputTokens,
           outputTokens: agentEv.usage.outputTokens,
         },
+        turnUsage: addTurnUsage(view.turnUsage, agentEv.usage),
       }
+    }
 
     case 'request_timing':
       return {
@@ -255,10 +309,20 @@ export function reduce(view: ChatView, agentEv: AgentEvent, now: number): ChatVi
     //   （reasoning_end 例外：它记墙钟给折叠头的时长用，见上）
     // - truncated：**故意什么都不做**。它是续写，前面的内容仍然有效，
     //   清空的话前半段凭空消失。跟 restart 相反，搞混了不报错
-    case 'reasoning_end':
+    case 'reasoning_end': {
       // 用户中断时这个事件不一定到达——渲染层对「不是最后一条且无 endedAt」
       // 的块按已结束处理（vibrate 不出负时长即可，见 App.tsx 的 durationOf）
+      //
+      // 一个字没有的块收尾即删（与回放 hydrateItems 跳过空思考同口径）：只带
+      // 签名的块（Gemini 作答文本的 thoughtSignature）排在最终回答后面，留着
+      // 它 splitTurns 认不出回答、会把回答折进过程。想完的空块本就不显示
+      // （timeline「思考 N」滤掉空文本），删了看不出差别
+      const last = view.items.at(-1)
+      if (last?.kind === 'reasoning' && last.text === '') {
+        return { ...view, items: view.items.slice(0, -1) }
+      }
       return patchLast(view, (r) => ({ ...r, endedAt: now }))
+    }
 
     case 'text_end':
     case 'truncated':
@@ -371,16 +435,21 @@ export function finishTurn(
   const stopped: ChatItem[] = interrupted
     ? [{ kind: 'notice', text: '已中断', resumable: true }]
     : []
-  if (at === -1) return { ...view, items: [...view.items, ...stopped], turnStartedAt: null }
+  if (at === -1) {
+    const items = [...view.items, ...stopped]
+    return { ...view, items, stepStart: items.length, turnStartedAt: null, turnUsage: null }
+  }
   const items = [...view.items]
   items[at] = {
     ...(items[at] as Extract<ChatItem, { kind: 'assistant' }>),
     finishedAt: now,
     model,
+    ...(view.turnUsage === null ? {} : { usage: view.turnUsage }),
     // turnStartedAt 为空时不给 elapsedMs——宁可不显示耗时也不显示一个编的
     ...(view.turnStartedAt === null ? {} : { elapsedMs: now - view.turnStartedAt }),
   }
-  return { ...view, items: [...items, ...stopped], turnStartedAt: null }
+  const next = [...items, ...stopped]
+  return { ...view, items: next, stepStart: next.length, turnStartedAt: null, turnUsage: null }
 }
 
 /**
@@ -391,7 +460,12 @@ export function finishTurn(
  */
 export function patchFooter(
   view: ChatView,
-  footer: { model: string | null; finishedAt: number; elapsedMs: number },
+  footer: {
+    model: string | null
+    finishedAt: number
+    elapsedMs: number
+    usage?: TurnUsage | null
+  },
 ): ChatView {
   const at = view.items.findLastIndex((item) => item.kind === 'assistant')
   if (at === -1) return view
@@ -401,6 +475,8 @@ export function patchFooter(
     finishedAt: footer.finishedAt,
     elapsedMs: footer.elapsedMs,
     ...(footer.model === null ? {} : { model: footer.model }),
+    // usage 同 model 的处理：宿主没拿到（null）别抹掉本地已有的
+    ...(footer.usage == null ? {} : { usage: footer.usage }),
   }
   return { ...view, items }
 }
@@ -426,6 +502,32 @@ const append = (view: ChatView, item: ChatItem): ChatView => ({
 /** 回放时两段思考接成一段：中间空一行，有一边是空的就不加（实时流在 reasoning_start 接） */
 const joinReasoning = (a: string, b: string): string =>
   a === '' || b === '' ? a + b : `${a}\n\n${b}`
+
+/**
+ * 正文尾巴错流（2026-12-25 拍板）：模型输出 R-C-R，第二段 reasoning 是流里
+ * 最后一段、且本步没有工具调用时（DS flash 这类通道错乱：正文断在中途，剩余
+ * 整段流进 reasoning_content），把这段 reasoning 接到正文末尾展示、不再留在
+ * 「思考 N」里。**只改展示**，落盘 parts 与回传历史不动。
+ *
+ * 条件（实时 reduce 与回放 hydrateItems 同口径）：
+ * - 本步（start 起）没有 tool 条目
+ * - 尾部两条是 assistant 正文 → 非空 reasoning
+ * - 正文之前本步已出现过 reasoning（「第二个」reasoning）
+ *
+ * 正常的多段 R-C-R（网关拼轮、模型双通道交替）第二段是真思考，后面还有
+ * 正文/工具或本步有工具——不会命中。
+ */
+function joinTailReasoning(items: ChatItem[], start: number): ChatItem[] {
+  const from = Math.max(0, Math.min(start, items.length))
+  const step = items.slice(from)
+  if (step.some((i) => i.kind === 'tool')) return items
+  const tail = step.at(-1)
+  const body = step.at(-2)
+  if (tail?.kind !== 'reasoning' || tail.text.trim() === '') return items
+  if (body?.kind !== 'assistant' || body.text === '') return items
+  if (!step.slice(0, -2).some((i) => i.kind === 'reasoning')) return items
+  return [...items.slice(0, -2), { ...body, text: body.text + tail.text }]
+}
 
 /**
  * 往最后一条同类条目上追加文本。类型对不上就新建一条——`text_delta` 先于
@@ -698,14 +800,19 @@ function elapsedOf(blocks: Block[], keep: number, end: number): { elapsedMs?: nu
 }
 
 /**
- * 存库消息尾巴上的卸载标记。两种形态（unload.ts）：文本版 `\n[已卸载，…]`，
- * shell 版 `\n# [已卸载，…]`（`#` 前缀防泄漏事故的产物）。
+ * 存库消息尾巴上的卸载标记。四种形态（unload.ts isStubbed 同口径）：
+ * 2026-12-12 起输出整块清空的整串 `# [已卸载]`、命令形态 `首行\n# [已卸载]`，
+ * 之前两代挂路径——文本版 `\n[已卸载，…]`、shell 版 `\n# [已卸载，…]`
+ * （`#` 前缀防泄漏事故的产物）。
  *
  * **带标记 = 这是一条存根**：session.historyRows 已在原位置换回库里的原文，
  * 并让历史分页跳过这些已展示行。这里仅过滤老数据残留的存根，不把截断内容
  * 冒充原文；不能靠本函数过滤后再到历史里找，否则思考与工具会分离。
+ *
+ * 标记必须**独占一行**（`^` 或前面是 `\n`）：单行正文末尾碰巧带着字样
+ * （`参考 # [已卸载]`）不是存根——旧正则 `\n?` 可选，会把这批误伤掉
  */
-const STUB_MARKER = /\n?#? ?\[已卸载，完整内容见 [^\]]*\]$/
+const STUB_MARKER = /(?:^|\n)#? ?\[已卸载(?:，完整内容见 [^\]]*)?\]$/
 
 const isStub = (text: string): boolean => STUB_MARKER.test(text)
 
@@ -734,9 +841,10 @@ export function hydrateItems(
     meta?: FooterMeta | null
     elapsedMs?: number | null
     finishedAt?: number | null
+    usage?: TurnUsage | null
   })[],
 ): ChatItem[] {
-  const items: ChatItem[] = []
+  let items: ChatItem[] = []
   const stubbed = new Set<ChatItem>()
   /** 每轮第一行处理前 items 的长度——页脚在本轮区间内定位尾部 assistant */
   const turnStarts = new Map<number, number>()
@@ -778,6 +886,7 @@ export function hydrateItems(
     }
 
     if (message.role === 'assistant') {
+      const start = items.length
       for (const part of message.parts) {
         if (part.type === 'text') {
           if (isStub(part.text) || part.text === '') continue
@@ -804,6 +913,7 @@ export function hydrateItems(
           if (isStub(command)) stubbed.add(item)
         }
       }
+      items = joinTailReasoning(items, start)
       continue
     }
 
@@ -872,6 +982,7 @@ export function hydrateItems(
       ...(items[at] as Extract<ChatItem, { kind: 'assistant' }>),
       model: row.meta.model.split('/').pop() ?? row.meta.model,
       elapsedMs: row.elapsedMs,
+      ...(row.usage == null ? {} : { usage: row.usage }),
       // null（老轮次缺 elapsed 算不出时刻）→ 不挂，页脚不显示——对齐
       // 实时路：中断轮本来也没有页脚
       ...(row.finishedAt != null ? { finishedAt: row.finishedAt } : {}),

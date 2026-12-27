@@ -10,12 +10,12 @@
 你的上下文窗口分三区，随 `.simple-code/memory/regions.jsonl` 记录水位：
 
 - **热区**：最近几轮的**原文**——工具输出、reasoning、对话全量在场
-- **温区**：老的 turn 降级为**存根**（前缀 + 文件引用 + 摘要）
+- **温区**：保底区外、摘要已就绪的段被 L0 摘要行顶替（2026-12-12 起进场
+  无缓冲带：卸载后只要 L0 ready 立刻顶，未就绪的段暂留极简存根）
 - **冷区**：更老的已合并成上层摘要（10 条 L0 → 1 条上层，递归）
 
-推进方向**从前往后**：老的先降级、最老的 stub 先打包成摘要（由
-`memory.stubTokens` 水位驱动，默认 16k）。最新几轮永远原文在场，没有
-「从后往前」的路径。
+推进方向**从前往后**：老的先卸载、摘要就绪即顶替（位置制，按保底线
+判定）。最新几轮永远原文在场，没有「从后往前」的路径。
 
 口径：**step** 是原子单位（一次工具调用/一条消息），**turn** 是用户
 一轮提问到收口；摘要按 step 窗口压缩，regions 按 step 闭区间记账。
@@ -90,11 +90,9 @@ VS Code 多根窗口里每个 folder 是独立 session，上下文不串。
   ≥24h 且之后所有任务合计 ≥30 轮，就派一个「反思」任务（停着的旧反思先关）。
   只在 VS Code 里；终端 sc 不触发。上次派出时间在 `.simple-code/reflect.json`，
   runlog 里 `ev: reflect_auto` 一次派出一行
-- **event**（`"$SIMPLE_CODE_EVENT" list/search/read/progress/describe/rename`）：
-  事件档案，2026-12-04 停更（归档准确率不足，见 note
-  event-usefulness-audit-2026-12-04）：不再自动归档，system prompt 不带
-  event 索引。旧档在 `.simple-code/events/` 仍可 search/read；
-  跨天进度记 goal note（没立 goal 的靠 memory search / git log）
+- **event 已下线（2026-12-08）**：CLI 与统计全撤，旧档只读保留在
+  `.simple-code/events/`，需要时直接文件读取（grep/head）；反思收尾改记
+  `.simple-code/reflect.json`（lastFinish/lastTheme）
 
 ## 4. 工具集（tools / bash / patch / lsp / mcp）
 
@@ -201,8 +199,7 @@ denyCommands/nonPathFrom）在 `~/.simple-code/approval.json`，「始终允许�
 
 常用键（速查，全量看 schema）：模型——`provider/model/baseUrl/apiKey/
 protocol/contextWindow/maxTokens/thinking/effort/cacheTtlMs`，多模型注册
-`models[]`；记忆——`memory.stubTokens`（默认 16k，摘要进场水位）、
-`memory.hotLeaves`（默认 8）；工具——`envPassthrough`（bash 子进程可见
+`models[]`；记忆——`memory.hotLeaves`（默认 8）；工具——`envPassthrough`（bash 子进程可见
 的白名单）；`maxIterations`（默认
 5000，单轮步数上限）；`sandbox`、timeout/输出上限系列。
 

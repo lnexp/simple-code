@@ -1,4 +1,5 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -22,7 +23,8 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })))
 })
 
-const CONFIG = {
+/** cacheTtlMs 可覆盖：测压缩点（stale 卸载触发 reloadSystem）时压到 1ms */
+const CONFIG = (cacheTtlMs?: number) => ({
   provider: 'alpha',
   model: 'a-small',
   providers: {
@@ -30,10 +32,10 @@ const CONFIG = {
       protocol: 'openai-chat',
       baseUrl: 'https://alpha.invalid',
       apiKey: '${ALPHA_KEY}',
-      models: { 'a-small': { contextWindow: 100_000 } },
+      models: { 'a-small': { contextWindow: 100_000, ...(cacheTtlMs ? { cacheTtlMs } : {}) } },
     },
   },
-}
+})
 const ENV = { ALPHA_KEY: 'sk-A' }
 
 const usage = (): Usage => ({
@@ -60,11 +62,20 @@ const drain = async (it: AsyncIterable<AgentEvent>) => {
   }
 }
 
-const open = async (onTurnStart: (turnsSince: (at: number) => number) => void) => {
+const open = async (
+  onTurnStart: (turnsSince: (at: number) => number) => void,
+  extra?: {
+    onIndexRendered?: () => void
+    cacheTtlMs?: number
+    /** session 建好前对目录做手脚（放 note 素材），bootstrap 要有料才落盘 */
+    prepare?: (dir: string) => Promise<void>
+  },
+) => {
   const dir = await mkdtemp(join(tmpdir(), 'sc-turnhook-'))
   dirs.push(dir)
+  if (extra?.prepare) await extra.prepare(dir)
   const globalPath = join(dir, 'global-settings.json')
-  await writeFile(globalPath, JSON.stringify(CONFIG), 'utf8')
+  await writeFile(globalPath, JSON.stringify(CONFIG(extra?.cacheTtlMs)), 'utf8')
   await loadConfig(dir, { globalPath, env: ENV })
   const rounds = [says('答一'), says('答二')]
   let n = 0
@@ -79,6 +90,7 @@ const open = async (onTurnStart: (turnsSince: (at: number) => number) => void) =
     stream,
     skipLock: true,
     onTurnStart,
+    ...(extra?.onIndexRendered ? { onIndexRendered: extra.onIndexRendered } : {}),
   })
   return { dir, session }
 }
@@ -114,6 +126,61 @@ describe('开轮回调 onTurnStart', () => {
     expect(rows.some((r) => r.state === 'reserved')).toBe(true)
     expect(hook.turnsSince?.(0)).toBe(3) // 主任务 1 + 其他任务 2，reserved 不算
     expect(hook.turnsSince?.(Date.now() + 60_000)).toBe(0)
+    await session.close()
+  })
+
+  it('不传 onIndexRendered 不崩（可选回调，不传 = 不调）', async () => {
+    const seen: number[] = []
+    const { session } = await open((turnsSince) => seen.push(turnsSince(0)))
+    await drain(session.send('一轮'))
+    expect(seen).toEqual([1])
+    await session.close()
+  })
+
+  it('onIndexRendered：冷建 bootstrap 后调一次，回调时刻 index.md 已落盘', async () => {
+    // 事故回归（2026-12-09 17:55）：冷建与开轮同秒，onTurnStart 查门槛时
+    // index.md 还没落盘（dynIndexTokens 读到 0），新建索引那一轮漏派。新回调
+    // 补查——必须断言文件在场，只数调用次数测不出这个时序
+    const fileAtCall: boolean[] = []
+    let dir = ''
+    const { session } = await open(() => {}, {
+      onIndexRendered: () => fileAtCall.push(existsSync(join(dir, '.simple-code', 'index.md'))),
+      prepare: async (d) => {
+        dir = d
+        // 预置一条 note：空库不 bootstrap（ensureDynIndex 短路返回 null）
+        await mkdir(join(d, '.simple-code/notes'), { recursive: true })
+        await writeFile(
+          join(d, '.simple-code/notes/hook-note.md'),
+          '---\nname: hook-note\ndescription: 回调时序的测试笔记\n---\n正文',
+          'utf8',
+        )
+      },
+    })
+    expect(fileAtCall).toEqual([true]) // 恰一次，且那一刻文件已在场
+    await drain(session.send('一轮'))
+    await session.close()
+  })
+
+  it('onIndexRendered：压缩点 reloadSystem 也补一次（stale 卸载触发）', async () => {
+    const fileAtCall: boolean[] = []
+    let dir = ''
+    const { session } = await open(() => {}, {
+      cacheTtlMs: 1, // TTL 1ms：第一轮结束睡 5ms，第二轮 send 走 stale 卸载车
+      onIndexRendered: () => fileAtCall.push(existsSync(join(dir, '.simple-code', 'index.md'))),
+      prepare: async (d) => {
+        dir = d
+        await mkdir(join(d, '.simple-code/notes'), { recursive: true })
+        await writeFile(
+          join(d, '.simple-code/notes/hook-note.md'),
+          '---\nname: hook-note\ndescription: 回调时序的测试笔记\n---\n正文',
+          'utf8',
+        )
+      },
+    })
+    await drain(session.send('第一轮'))
+    await new Promise((r) => setTimeout(r, 5)) // 缓存 TTL 过期
+    await drain(session.send('第二轮'))
+    expect(fileAtCall).toEqual([true, true]) // 冷建一次 + 压缩点一次，都在场
     await session.close()
   })
 })

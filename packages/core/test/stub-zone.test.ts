@@ -1,15 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { LiveMessage, Summary } from '../src/loop/assemble.ts'
-import { activateBeyondStubZone } from '../src/loop/summarize.ts'
+import { activateBeyondFloor } from '../src/loop/summarize.ts'
 
 /**
- * 存根区按 **step** 数，不按 turn（2026-09-28 纠偏）。9-24 用户原话「保底区往上
- * 再数 30 个组 tool call」并否决 turn 粒度；定稿文档误写「30 轮」，实现数了
- * turnId——一个 turn 常有 20~50 次工具调用，30 turn 永远到不了。
- *
- * 夹具：一个大 turn（turn 1，step 1..6，像一次连跑六条命令）+ 当前 turn 的
- * 最后一条在保底区。stubSteps=3：区里装 step 6、5、4，step 1..3 在区外。
- * 按 turn 数的话 turn 1 只算「1 轮」，整个 turn 都在区里，一条都不进场。
+ * 摘要进场判据（2026-12-12 起为二级递进）：保底区（floorStart 起）之外的
+ * 段，ready 摘要**立即进场**。原来的存根缓冲带（保底上方 stubSteps 个 step
+ * 与 stubTokens 先到先停）已取消——12-12 实测模型回读被卸原文的频率近 0，
+ * 缓冲带多留的存根纯属白占窗口。只有摘要还没就绪的段才暂留存根，等
+ * uncovered 催 kick 出自己的 L0。
  */
 const msg = (turnId: number, stepId: number): LiveMessage => ({
   message: { role: 'assistant', parts: [{ type: 'text', text: `s${stepId}` }] },
@@ -31,17 +29,17 @@ const summary = (id: number, coversFrom: number, coversTo: number): Summary => (
   owner: null,
 })
 
-describe('存根区按 step 计数', () => {
+describe('保底区外立即进场（无缓冲带）', () => {
+  // 夹具：一个大 turn（turn 1，step 1..6，像一次连跑六条命令）+ 当前 turn 的
+  // 最后一条在保底区。保底只圈 step 7 → step 1..6 全在保底区外
   const live = [1, 2, 3, 4, 5, 6].map((s) => msg(1, s)).concat([msg(2, 7)])
-  const floorStart = live.length - 1 // 保底区只圈 step 7
+  const floorStart = live.length - 1
 
-  const run = (stubSteps: number) => {
+  const run = () => {
     const activated: number[] = []
-    activateBeyondStubZone({
+    activateBeyondFloor({
       live,
       floorStart,
-      stubSteps,
-      stubTokens: 1e9, // 只让 step 界起作用
       summaries: () => [summary(1, 1, 3), summary(2, 4, 6)],
       activateSummary: (stepId) => {
         activated.push(stepId)
@@ -51,12 +49,75 @@ describe('存根区按 step 计数', () => {
     return activated
   }
 
-  it('同一个 turn 里的多个 step 分别计数：区外段进场、区内段不进', () => {
-    expect(run(3)).toEqual([1]) // step 1..3 出区 → 摘要 1 进场；4..6 在区内
+  it('保底区外的段全部进场——ready 了就不等（缓冲带取消后的新行为）', () => {
+    // 旧机制（stubSteps=3）下只有摘要 1 进场、摘要 2 被缓冲带挡住；现在
+    // 两段都出保底线，全部立即进场
+    expect(run()).toEqual([1, 4])
   })
 
-  it('区装得下全部 step 时一条都不进（对照组，排除「无条件进场」的假绿）', () => {
-    expect(run(6)).toEqual([])
+  it('对照组：live 全在保底区（floorStart=0）时一条都不进', () => {
+    const activated: number[] = []
+    activateBeyondFloor({
+      live,
+      floorStart: 0,
+      summaries: () => [summary(1, 1, 3)],
+      activateSummary: (stepId) => {
+        activated.push(stepId)
+        return true
+      },
+    })
+    expect(activated).toEqual([])
+  })
+
+  it('跨保底线的段不进——半原文半摘要没有意义，等整段老化出界', () => {
+    // 段内 step 10 在保底区外、step 11 在保底区内 → 整段不动
+    const crossing = [msg(5, 10), msg(6, 11)]
+    const activated: number[] = []
+    activateBeyondFloor({
+      live: crossing,
+      floorStart: 1,
+      summaries: () => [summary(1, 10, 11)],
+      activateSummary: (stepId) => {
+        activated.push(stepId)
+        return true
+      },
+    })
+    expect(activated).toEqual([])
+  })
+
+  it('与在场摘要重叠的段即使区外有 live 也不进（压缩点中途新合并的父行）', () => {
+    // 2026-12-23 真机：applyPendingMerges 跑完后后台合并才写入 L2 64849
+    // （盖住刚进场的 L1 64845 和后面还有 live 的段），同一个压缩点的
+    // activateByZone 把它翻进场 → 父子同时在 context；下次 reload 的
+    // repairAppliedChains 把子行翻出 → 非压缩点前缀断裂。
+    const withTail = [1, 2, 3, 4, 5].map((s) => msg(1, s))
+    const childActive = { ...summary(1, 1, 3), level: 1, inContext: true }
+    const parentReady = { ...summary(2, 1, 4), level: 2 }
+    const activated: number[] = []
+    activateBeyondFloor({
+      live: withTail,
+      floorStart: 4, // step 5 在保底区，1..4 在区外
+      summaries: () => [childActive, parentReady],
+      activateSummary: (stepId) => {
+        activated.push(stepId)
+        return true
+      },
+    })
+    expect(activated).toEqual([])
+  })
+
+  it('只读一次 summaries——链根筛选复用开头那份结果', () => {
+    let reads = 0
+    activateBeyondFloor({
+      live,
+      floorStart,
+      summaries: () => {
+        reads++
+        return [summary(1, 1, 3), summary(2, 4, 6)]
+      },
+      activateSummary: () => true,
+    })
+    expect(reads).toBe(1)
   })
 })
 
@@ -66,11 +127,9 @@ describe('孤儿段进场：段内无 live、摘要不在场（2026-09-28 真库
   const live = [msg(5, 10), msg(6, 11)]
   const run = (summaries: Summary[], floorStart = live.length - 1) => {
     const activated: number[] = []
-    activateBeyondStubZone({
+    activateBeyondFloor({
       live,
       floorStart,
-      stubSteps: 30,
-      stubTokens: 1e9,
       summaries: () => summaries,
       activateSummary: (stepId) => {
         activated.push(stepId)
@@ -80,7 +139,7 @@ describe('孤儿段进场：段内无 live、摘要不在场（2026-09-28 真库
     return activated
   }
 
-  it('孤儿段的摘要进场——哪怕存根区装得下全部 live（ceiling=0 也不挡）', () => {
+  it('孤儿段的摘要进场——哪怕保底区外一条 live 都没有', () => {
     expect(run([summary(1, 1, 3)])).toEqual([1])
   })
 
@@ -89,14 +148,22 @@ describe('孤儿段进场：段内无 live、摘要不在场（2026-09-28 真库
     expect(run([summary(1, 1, 3), inCtx])).toEqual([])
   })
 
+  it('停车行不进场：孤儿段与保底区外都不激活（碎片兜底第二层）', () => {
+    const parked = { ...summary(1, 1, 3), parked: true }
+    expect(run([parked])).toEqual([])
+    const parkedLive = { ...summary(2, 10, 11), parked: true }
+    expect(run([parkedLive], 2)).toEqual([])
+    expect(run([summary(2, 10, 11)], 2)).toEqual([10])
+  })
+
   it('同段 L1 与未合并 L0 并存：先进 L1，L0 随之判重叠', () => {
     const l1 = { ...summary(2, 1, 6), level: 1 }
     expect(run([summary(1, 1, 3), l1])).toEqual([1]) // 只进了一条（L1，coversFrom 1）
   })
 
-  it('段内还有 live 的不走孤儿通道（仍按存根区位置判）', () => {
-    // step 10 在存根区里（ceiling=0）→ 不进
-    expect(run([summary(1, 10, 10)])).toEqual([])
+  it('段内还有 live 的不走孤儿通道（仍按保底线位置判）', () => {
+    // step 10、11 都在保底区内（floorStart=0）→ 不进
+    expect(run([summary(1, 10, 10)], 0)).toEqual([])
   })
 })
 
@@ -105,11 +172,9 @@ describe('稀疏 step 号：链根区间按区间判，不逐号展开（task-tr
   // 判只比几次。live 有一条落在缝里没被盖住 → kick；都盖住 → 不 kick（对照组）
   const run = (gapStep: number) => {
     let kicked = 0
-    activateBeyondStubZone({
+    activateBeyondFloor({
       live: [msg(1, 5), msg(2, gapStep), msg(3, 3_000_000_000)],
       floorStart: 2,
-      stubSteps: 0,
-      stubTokens: 0,
       summaries: () => [
         { ...summary(1, 1, 1_000_000_000), inContext: true },
         { ...summary(2, 2_000_000_000, 2_999_999_999), inContext: true },

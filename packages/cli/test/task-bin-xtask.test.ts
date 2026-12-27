@@ -233,3 +233,103 @@ describe('task-send --all（全项目任务列表）', () => {
     expect(out.join('')).toContain('跨项目派发只在个人助手目录可用')
   })
 })
+
+describe('task-bin --folder --write（执行版派发，12-12）', () => {
+  it('--write 随请求带 write:true；不带 --write 的请求没有这个字段', async () => {
+    const gw = fakeGateway(() => ({ ok: true, name: '查' }))
+    quiet()
+    expect(
+      await taskMain(
+        ['--folder', '/w/proj-a', '--write', '查'],
+        envOf(gw.sockPath),
+        async () => '',
+      ),
+    ).toBe(0)
+    expect(gw.got[0]).toMatchObject({ type: 'cli-dispatch', write: true })
+    expect(
+      await taskMain(['--folder', '/w/proj-a', '查'], envOf(gw.sockPath), async () => ''),
+    ).toBe(0)
+    expect('write' in (gw.got[1] ?? {})).toBe(false)
+  })
+
+  it('--write 不带 --folder → 3，提示只配合 --folder', async () => {
+    const out = quiet()
+    expect(
+      await taskMain(['--write', '查'], envOf('/nonexistent/sc/gateway.sock'), async () => ''),
+    ).toBe(3)
+    expect(out.join('')).toContain('--write 只配合 --folder 用')
+  })
+})
+
+describe('task-send --folder（跨项目续派/关闭，12-12）', () => {
+  it('续派：cli-send 带〔task-send〕前缀；~ 路径展开规范化', async () => {
+    const gw = fakeGateway(() => ({ ok: true }))
+    const out = quiet()
+    const code = await taskSendMain(
+      ['--folder', '~/w/proj-a', '调查某问题', '再查一下 X'],
+      envOf(gw.sockPath),
+    )
+    expect(code).toBe(0)
+    expect(gw.got).toEqual([
+      {
+        type: 'cli-send',
+        root: '/w/assistant',
+        folder: join(homedir(), 'w/proj-a'),
+        task: '调查某问题',
+        text: '〔task-send〕再查一下 X',
+      },
+    ])
+    expect(out.join('')).toContain(`已发给 ${join(homedir(), 'w/proj-a')} · 「调查某问题」`)
+    expect(out.join('')).toContain('跑着=插话排队，停着=唤醒开新轮')
+  })
+
+  it('关闭：--folder <路径> --close <任务名>，也认 --close 在前', async () => {
+    const gw = fakeGateway(() => ({ ok: true }))
+    const out = quiet()
+    expect(
+      await taskSendMain(['--folder', '/w/proj-a', '--close', '调查某问题'], envOf(gw.sockPath)),
+    ).toBe(0)
+    expect(gw.got[0]).toEqual({
+      type: 'cli-close',
+      root: '/w/assistant',
+      folder: '/w/proj-a',
+      task: '调查某问题',
+    })
+    expect(out.join('')).toContain('已关掉 /w/proj-a · 「调查某问题」')
+    expect(out.join('')).toContain('末段合回历史，之后不能再续派')
+    expect(
+      await taskSendMain(['--close', '--folder', '/w/proj-a', '调查某问题'], envOf(gw.sockPath)),
+    ).toBe(0)
+    expect(gw.got[1]).toEqual({
+      type: 'cli-close',
+      root: '/w/assistant',
+      folder: '/w/proj-a',
+      task: '调查某问题',
+    })
+  })
+
+  it('参数错都退 3 且不发请求：--folder 撞 --all / 缺文本 / 缺任务名 / --folder 后没路径', async () => {
+    const gw = fakeGateway(() => ({ ok: true }))
+    quiet()
+    expect(await taskSendMain(['--folder', '/w/a', '--all'], envOf(gw.sockPath))).toBe(3)
+    expect(await taskSendMain(['--folder', '/w/a', '任务x'], envOf(gw.sockPath))).toBe(3)
+    expect(await taskSendMain(['--folder'], envOf(gw.sockPath))).toBe(3)
+    expect(await taskSendMain(['--folder', '/w/a', '--close'], envOf(gw.sockPath))).toBe(3)
+    expect(gw.got).toEqual([])
+  })
+
+  it('网关拒绝（不是自己派出的）→ 1 透传错误；网关不可达 → 2', async () => {
+    const gw = fakeGateway(() => ({ ok: false, error: '不是你派出的跨项目任务' }))
+    const out = quiet()
+    expect(await taskSendMain(['--folder', '/w/a', '任务x', '继续'], envOf(gw.sockPath))).toBe(1)
+    expect(out.join('')).toContain('不是你派出的跨项目任务')
+    out.length = 0
+    expect(
+      await taskSendMain(
+        ['--folder', '/w/a', '任务x', '继续'],
+        envOf('/nonexistent/sc/gateway.sock'),
+      ),
+    ).toBe(2)
+    expect(out.join('')).toContain('网关不可达')
+  })
+})

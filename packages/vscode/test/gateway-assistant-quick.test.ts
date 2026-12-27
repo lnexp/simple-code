@@ -244,7 +244,7 @@ describe('快查收录口径（与全量轮询逐条一致）', () => {
     expect(h.inbox().length).toBe(1)
     expect(JSON.parse(h.inbox()[0]!).message_id).toBe('om_q1')
     expect(h.delivers.length).toBe(1)
-    expect(h.delivers[0]!.text).toContain('私聊 张三')
+    expect(h.delivers[0]!.text).toContain('私聊「张三」')
     expect(JSON.parse(h.inbox()[0]!).status).toBe('dispatched')
   })
 

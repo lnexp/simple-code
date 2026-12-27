@@ -3,6 +3,8 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { REPLY_TAG_RULE } from '../src/gateway-assistant.ts'
+import { parseCliRequest, parseFromGateway } from '../src/gateway-protocol.ts'
 import { createGatewayServer, type GatewayServer } from '../src/gateway-serve.ts'
 import { createXtask } from '../src/gateway-xtask.ts'
 
@@ -61,6 +63,8 @@ type FakeWindow = {
   ackDispatch: (msg: Record<string, unknown>) => Record<string, unknown>
   /** 对 send 的 ack 回法；返回 null = 挂住不回（模拟投递在途等 ack），releaseSends 放行 */
   ackSend: (msg: Record<string, unknown>) => Record<string, unknown> | null
+  /** 对 xsend/xclose 的 ack 回法（12-12 续派/关闭） */
+  ackX: (msg: Record<string, unknown>) => Record<string, unknown>
   /** 放行挂住的 send，全部按 ok:true 回 */
   releaseSends: () => void
 }
@@ -77,7 +81,7 @@ const statusOf = (folders: string[]): string =>
 function connectWindow(
   sockPath: string,
   folders: string[],
-  over?: Partial<Pick<FakeWindow, 'ackDispatch' | 'ackSend'>>,
+  over?: Partial<Pick<FakeWindow, 'ackDispatch' | 'ackSend' | 'ackX'>>,
 ): FakeWindow {
   const w: FakeWindow = {
     got: [],
@@ -85,6 +89,7 @@ function connectWindow(
     ackDispatch:
       over?.ackDispatch ?? ((msg) => ({ type: 'ack', ref: msg.ref, ok: true, name: '调查某问题' })),
     ackSend: over?.ackSend ?? ((msg) => ({ type: 'ack', ref: msg.ref, ok: true })),
+    ackX: over?.ackX ?? ((msg) => ({ type: 'ack', ref: msg.ref, ok: true })),
     releaseSends: () => {},
   }
   const held: Array<Record<string, unknown>> = []
@@ -103,6 +108,8 @@ function connectWindow(
       const msg = JSON.parse(line) as Record<string, unknown>
       w.got.push(msg)
       if (msg.type === 'dispatch') sock.write(JSON.stringify(w.ackDispatch(msg)) + '\n')
+      else if (msg.type === 'xsend' || msg.type === 'xclose')
+        sock.write(JSON.stringify(w.ackX(msg)) + '\n')
       else if (msg.type === 'send') {
         const ack = w.ackSend(msg)
         if (ack !== null) sock.write(JSON.stringify(ack) + '\n')
@@ -324,6 +331,8 @@ describe('跨项目派发网关（xtask）', () => {
     expect(send.owner).toBe('')
     expect(String(send.text).startsWith('〔任务结果〕/w/proj-a · 调查某问题 · 完成\n')).toBe(true)
     expect(String(send.text)).toContain('查完了：结论在此')
+    // 12-11 拍板：回执轮也带〔待回复〕判定（此前只拼在 pollTurn/kickoffTurn）
+    expect(String(send.text)).toContain(REPLY_TAG_RULE)
     // 投递成功（助手窗口 ack 了）→ 待投删掉
     await until(() => !existsSync(r.pendingFile))
     void target
@@ -451,5 +460,234 @@ describe('跨项目派发网关（xtask）', () => {
     assistant.releaseSends()
     await until(() => !existsSync(r.pendingFile))
     r.server.close()
+  })
+})
+
+describe('跨项目续派/关闭（cli-send / cli-close，12-12）', () => {
+  it('来源校验与在线判定：非助手目录拒、目标不在线拒（不挂起）', async () => {
+    const r = rig(ASSISTANT)
+    await r.server.listen()
+    const denied = await cliAsk(r.sockPath, {
+      type: 'cli-send',
+      root: '/w/other',
+      folder: TARGET,
+      task: '调查某问题',
+      text: '〔task-send〕继续',
+    })
+    expect(denied).toEqual({ ok: false, error: '跨项目派发只在个人助手目录可用' })
+    const deniedClose = await cliAsk(r.sockPath, {
+      type: 'cli-close',
+      root: '/w/other',
+      folder: TARGET,
+      task: '调查某问题',
+    })
+    expect(deniedClose).toEqual({ ok: false, error: '跨项目派发只在个人助手目录可用' })
+    const offline = await cliAsk(r.sockPath, {
+      type: 'cli-close',
+      root: ASSISTANT,
+      folder: '/w/nowhere',
+      task: '调查某问题',
+    })
+    expect(offline).toEqual({ ok: false, error: '目标目录没有打开的 VS Code 窗口：/w/nowhere' })
+    r.server.close()
+  })
+
+  it('cli-send：在线 → 窗口收 xsend（folder/task/text/origin）；ack ok → CLI ok；记 gateway_xtask_send', async () => {
+    const r = rig(ASSISTANT)
+    await r.server.listen()
+    const w = connectWindow(r.sockPath, [TARGET])
+    const res = await cliAsk(r.sockPath, {
+      type: 'cli-send',
+      root: ASSISTANT,
+      folder: TARGET,
+      task: '调查某问题',
+      text: '〔task-send〕再查一下 X',
+    })
+    expect(res).toEqual({ ok: true })
+    const xsend = w.got.find((m) => m.type === 'xsend') as Record<string, unknown>
+    expect(xsend).toMatchObject({
+      folder: TARGET,
+      task: '调查某问题',
+      text: '〔task-send〕再查一下 X',
+      origin: { folder: ASSISTANT, owner: '' },
+    })
+    expect(r.logs.some((e) => e.ev === 'gateway_xtask_send' && e.ok === true)).toBe(true)
+    r.server.close()
+  })
+
+  it('cli-close：在线 → 窗口收 xclose（task/origin）；窗口拒绝（不是自己派出的）→ CLI 收 error', async () => {
+    const r = rig(ASSISTANT)
+    await r.server.listen()
+    const w = connectWindow(r.sockPath, [TARGET])
+    const res = await cliAsk(r.sockPath, {
+      type: 'cli-close',
+      root: ASSISTANT,
+      folder: TARGET,
+      task: '调查某问题',
+    })
+    expect(res).toEqual({ ok: true })
+    const xclose = w.got.find((m) => m.type === 'xclose') as Record<string, unknown>
+    expect(xclose).toMatchObject({
+      folder: TARGET,
+      task: '调查某问题',
+      origin: { folder: ASSISTANT, owner: '' },
+    })
+    expect(r.logs.some((e) => e.ev === 'gateway_xtask_close' && e.ok === true)).toBe(true)
+    r.server.close()
+  })
+
+  it('窗口拒绝（ack ok:false 带 reason）→ CLI 透传 reason；记 gateway_xtask_send ok:false', async () => {
+    const r = rig(ASSISTANT)
+    await r.server.listen()
+    connectWindow(r.sockPath, [TARGET], {
+      ackX: (msg) => ({ type: 'ack', ref: msg.ref, ok: false, reason: '不是你派出的跨项目任务' }),
+    })
+    const res = await cliAsk(r.sockPath, {
+      type: 'cli-send',
+      root: ASSISTANT,
+      folder: TARGET,
+      task: '别的任务',
+      text: '〔task-send〕继续',
+    })
+    expect(res).toEqual({ ok: false, error: '不是你派出的跨项目任务' })
+    expect(r.logs.some((e) => e.ev === 'gateway_xtask_send' && e.ok === false)).toBe(true)
+    r.server.close()
+  })
+
+  it('deliver 的可选 waitMs 覆盖默认等待（cli-close 排空摘要欠账时要 120 秒）', async () => {
+    const r = rig(ASSISTANT) // rig 的默认 waitMs=500
+    await r.server.listen()
+    let resolved: unknown
+    const t0 = Date.now()
+    void r.server
+      .deliver(
+        '/w/nowhere',
+        (ref) => ({ type: 'send', ref, folder: '/w/nowhere', owner: '', text: 'x' }),
+        1500,
+      )
+      .then((a) => {
+        resolved = a
+      })
+    await new Promise((res) => setTimeout(res, 700))
+    expect(resolved).toBeUndefined() // 默认 500 早超时——覆盖 1500 仍在等
+    await until(() => resolved !== undefined)
+    expect(resolved).toBeNull()
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(1400)
+    r.server.close()
+  })
+})
+
+describe('--write 派发（执行版任务书，12-12）', () => {
+  it('write:true → 任务书换执行版固定说明；runlog 记 write:true；默认派发 runlog 记 write:false', async () => {
+    const r = rig(ASSISTANT)
+    await r.server.listen()
+    const w = connectWindow(r.sockPath, [TARGET])
+    const res = await cliAsk(r.sockPath, {
+      type: 'cli-dispatch',
+      root: ASSISTANT,
+      folder: TARGET,
+      brief: '查一下并修好',
+      write: true,
+    })
+    expect(res).toEqual({ ok: true, name: '调查某问题' })
+    const brief = String(
+      (w.got.find((m) => m.type === 'dispatch') as Record<string, unknown>).brief,
+    )
+    expect(brief.split('\n')[0]).toBe('查一下并修好')
+    expect(
+      brief.startsWith('查一下并修好\n\n〔个人助手派发〕来自 /w/assistant 主任务（用户授意执行）'),
+    ).toBe(true)
+    expect(brief).toContain(
+      '允许按任务书改文件、写文档、跑脚本或本地 commit，禁止 push、发布或破坏性外部操作',
+    )
+    expect(r.logs.some((e) => e.ev === 'gateway_xtask_dispatch' && e.write === true)).toBe(true)
+    // 默认（无 write）：仍是只读头、runlog write:false
+    await cliAsk(r.sockPath, {
+      type: 'cli-dispatch',
+      root: ASSISTANT,
+      folder: TARGET,
+      brief: '查一下',
+    })
+    const brief2 = String(
+      (w.got.filter((m) => m.type === 'dispatch').at(-1) as Record<string, unknown>).brief,
+    )
+    expect(
+      brief2.startsWith('查一下\n\n〔个人助手派发〕来自 /w/assistant 主任务。本任务只调查'),
+    ).toBe(true)
+    expect(r.logs.some((e) => e.ev === 'gateway_xtask_dispatch' && e.write === false)).toBe(true)
+    r.server.close()
+  })
+})
+
+describe('协议解析：xsend/xclose 与 CLI 新请求的严格校验（12-12）', () => {
+  const origin = { folder: ASSISTANT, owner: '' }
+
+  it('xsend/xclose：字段齐才认；缺 text/origin、坏 ref → 整行丢', () => {
+    expect(
+      parseFromGateway(
+        JSON.stringify({ type: 'xsend', ref: 1, folder: TARGET, task: 't', text: 'x', origin }),
+      ),
+    ).toEqual({ type: 'xsend', ref: 1, folder: TARGET, task: 't', text: 'x', origin })
+    expect(
+      parseFromGateway(
+        JSON.stringify({ type: 'xsend', ref: 1, folder: TARGET, task: 't', origin }),
+      ),
+    ).toBeNull()
+    expect(
+      parseFromGateway(
+        JSON.stringify({ type: 'xsend', ref: 1, folder: TARGET, task: 't', text: 'x' }),
+      ),
+    ).toBeNull()
+    expect(
+      parseFromGateway(
+        JSON.stringify({ type: 'xclose', ref: 2, folder: TARGET, task: 't', origin }),
+      ),
+    ).toEqual({ type: 'xclose', ref: 2, folder: TARGET, task: 't', origin })
+    expect(
+      parseFromGateway(JSON.stringify({ type: 'xclose', ref: 2, folder: TARGET, task: 't' })),
+    ).toBeNull()
+  })
+
+  it('cli-send/cli-close：字段齐才认；cli-dispatch 的 write 只认 true', () => {
+    expect(
+      parseCliRequest(
+        JSON.stringify({ type: 'cli-send', root: ASSISTANT, folder: TARGET, task: 't', text: 'x' }),
+      ),
+    ).toEqual({ type: 'cli-send', root: ASSISTANT, folder: TARGET, task: 't', text: 'x' })
+    expect(
+      parseCliRequest(
+        JSON.stringify({ type: 'cli-send', root: ASSISTANT, folder: TARGET, task: 't' }),
+      ),
+    ).toBeNull()
+    expect(
+      parseCliRequest(
+        JSON.stringify({ type: 'cli-close', root: ASSISTANT, folder: TARGET, task: 't' }),
+      ),
+    ).toEqual({ type: 'cli-close', root: ASSISTANT, folder: TARGET, task: 't' })
+    expect(
+      parseCliRequest(JSON.stringify({ type: 'cli-close', root: ASSISTANT, folder: TARGET })),
+    ).toBeNull()
+    expect(
+      parseCliRequest(
+        JSON.stringify({
+          type: 'cli-dispatch',
+          root: ASSISTANT,
+          folder: TARGET,
+          brief: 'b',
+          write: true,
+        }),
+      ),
+    ).toMatchObject({ write: true })
+    expect(
+      parseCliRequest(
+        JSON.stringify({
+          type: 'cli-dispatch',
+          root: ASSISTANT,
+          folder: TARGET,
+          brief: 'b',
+          write: 'yes',
+        }),
+      ),
+    ).toBeNull()
   })
 })

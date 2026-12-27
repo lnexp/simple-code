@@ -36,6 +36,15 @@ describe('shims（宿主内置 Node 优先、系统 node 兜底）', () => {
     await ensureShims([], { binDir, nodeBin: process.execPath })
     expect(await readFile(path, 'utf8')).toContain('custom')
   })
+
+  it('清除退役 event 的自有 shim（BINS 已去 EVENT，升级后旧 shim 会坏链）', async () => {
+    const binDir = await mkdtemp(join(tmpdir(), 'sc-retired-event-'))
+    dirs.push(binDir)
+    const path = join(binDir, 'sc-event')
+    await writeFile(path, '#!/bin/sh\n# SimpleCode 自动生成\nexec node /old/event.js')
+    await ensureShims([], { binDir, nodeBin: process.execPath })
+    await expect(readFile(path)).rejects.toThrow()
+  })
   it('写 shim 并真的能跑：参数透传、输出回收', async () => {
     const binDir = await mkdtemp(join(tmpdir(), 'sc-shim-'))
     const scriptDir = await mkdtemp(join(tmpdir(), 'sc-script-'))

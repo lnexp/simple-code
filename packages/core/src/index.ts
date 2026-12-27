@@ -1,3 +1,8 @@
+export type { AssistantFormView, EditAssistantOp } from './config/assistant-form.ts'
+export {
+  ASSISTANT_CONFIG_PATH,
+  readAssistantForm,
+} from './config/assistant-form.ts'
 export { deepMerge } from './config/denylist.ts'
 export { expandEnv } from './config/env.ts'
 export type { LoadedConfig, LoadOptions, ModelRef } from './config/load.ts'
@@ -55,6 +60,7 @@ export type {
   ToolCallPart,
   ToolDefinition,
   ToolResultPart,
+  TurnUsage,
   Usage,
 } from './llm/types.ts'
 export { hasPendingToolCalls, interruptedResult, normalizeHistory } from './loop/normalize.ts'
@@ -65,6 +71,7 @@ export { requestWithRetry } from './loop/retry.ts'
 export type { LoopContext, LoopDeps, MemoryDeps, Task } from './loop/run.ts'
 export { run } from './loop/run.ts'
 export {
+  addTurnUsage,
   estimateMessageTokens,
   estimateTokens,
   totalInputTokens,
@@ -74,6 +81,7 @@ export { unloadMessage } from './loop/unload.ts'
 export { startCredentialProxy } from './proxy/credential-proxy.ts'
 export { forwardBlock, forwardLine, LLM_PROXY_PORT } from './remote.ts'
 export { logRun, logRunTo, runLogPath, syncLogRunTo } from './runlog.ts'
+export { readAssistantFolder } from './session/assistant.ts'
 export { openDbReadOnly } from './session/db.ts'
 export type { SetTimer } from './session/idle.ts'
 export { watchIdle } from './session/idle.ts'
@@ -123,6 +131,8 @@ export {
   TASK_PORT_ENV,
   TASK_TOKEN_ENV,
   TASK_TOKEN_HEADER,
+  type TaskCloseRequest,
+  type TaskCloseResponse,
   type TaskDispatchRequest,
   type TaskDispatchResponse,
   type TaskModelEntry,
@@ -146,6 +156,11 @@ export { createBashTool } from './tools/bash.ts'
 export type { BgProcessInfo } from './tools/bg.ts'
 export { parseStamp } from './tools/decay.ts'
 export { describeError } from './tools/describe.ts'
+export {
+  dynIndexTokens,
+  INDEX_LIMIT_TOKENS,
+  INDEX_TARGET_TOKENS,
+} from './tools/dyn-index.ts'
 export {
   type LessonWriteInput,
   listLessons,

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterAll, describe, expect, it } from 'vitest'
 import { openDb, WAL_SIZE_LIMIT } from '../src/session/db.ts'
-import { SCHEMA } from '../src/session/schema.sql.ts'
+import { applyMigrations, SCHEMA } from '../src/session/schema.sql.ts'
 
 const MB = 1024 * 1024
 const dirs: string[] = []
@@ -108,34 +108,48 @@ describe('steps(turn_id) 索引（2026-11-28，large-db-bench 挂账的 indexSte
     expect(n).toBe(1)
   })
 
-  it('summaries 两个性能索引：覆盖区间索引 + 在场行部分索引（列序即查询列序）', () => {
+  it('summaries 性能索引：覆盖区间、在场行部分索引、指纹覆盖索引（列序即查询列序）', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sc-idx-'))
     dirs.push(dir)
     const path = join(dir, 'new.db')
     const db = openDb(path)
     db.exec(SCHEMA)
+    applyMigrations(db)
     db.close()
     const raw = new DatabaseSync(path)
     const cols = (name: string) =>
       (raw.prepare(`PRAGMA index_info(${name})`).all() as { name: string }[]).map((r) => r.name)
     expect(cols('summaries_covers')).toEqual(['owner', 'covers_from', 'covers_to'])
     expect(cols('summaries_in_context')).toEqual(['owner', 'covers_from', 'level'])
+    expect(cols('summaries_fingerprint')).toEqual([
+      'owner',
+      'id',
+      'level',
+      'covers_from',
+      'covers_to',
+      'in_context',
+      'status',
+      'superseded_by',
+      'parked',
+    ])
     raw.close()
   })
 
-  it('存量库：表在、这些索引被删掉 → 开库按 SCHEMA 补建', () => {
+  it('存量库：表在、这些索引被删掉 → 开库按迁移补建', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sc-idx-'))
     dirs.push(dir)
     const path = join(dir, 'old.db')
     const first = openDb(path)
     first.exec(SCHEMA)
+    applyMigrations(first)
     first.exec(
-      'DROP INDEX summaries_covers; DROP INDEX summaries_in_context; DROP INDEX summaries_status;',
+      'DROP INDEX summaries_covers; DROP INDEX summaries_in_context; DROP INDEX summaries_status; DROP INDEX summaries_fingerprint;',
     )
     first.close()
 
     const db = openDb(path)
     db.exec(SCHEMA)
+    applyMigrations(db)
     db.close()
     const raw = new DatabaseSync(path)
     const names = (
@@ -146,6 +160,58 @@ describe('steps(turn_id) 索引（2026-11-28，large-db-bench 挂账的 indexSte
         .all() as { name: string }[]
     ).map((r) => r.name)
     raw.close()
-    expect(names).toEqual(['summaries_covers', 'summaries_in_context', 'summaries_status'])
+    expect(names).toEqual([
+      'summaries_covers',
+      'summaries_fingerprint',
+      'summaries_in_context',
+      'summaries_status',
+    ])
+  })
+})
+
+describe('老库缺 MIGRATIONS 补的列（2026-12-21 真机会话建立失败：no such column: parked）', () => {
+  it('summaries 只有 task-v3 之前的列 → exec(SCHEMA)+applyMigrations 不炸，补列并建索引', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sc-old-'))
+    dirs.push(dir)
+    const path = join(dir, 'old.db')
+    const old = new DatabaseSync(path)
+    old.exec(`CREATE TABLE summaries (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      level         INTEGER NOT NULL,
+      covers_from   INTEGER NOT NULL,
+      covers_to     INTEGER NOT NULL,
+      text          TEXT NOT NULL,
+      status        TEXT NOT NULL,
+      in_context    INTEGER NOT NULL DEFAULT 0,
+      superseded_by INTEGER REFERENCES summaries(id),
+      head          TEXT,
+      archive_path  TEXT,
+      name          TEXT
+    )`)
+    old.close()
+
+    const db = openDb(path)
+    expect(() => {
+      db.exec(SCHEMA)
+      applyMigrations(db)
+    }).not.toThrow()
+    db.close()
+
+    const raw = new DatabaseSync(path)
+    const cols = (raw.prepare('PRAGMA table_info(summaries)').all() as { name: string }[]).map(
+      (r) => r.name,
+    )
+    expect(cols).toContain('owner')
+    expect(cols).toContain('parked')
+    expect(cols).toContain('source')
+    const names = (
+      raw
+        .prepare(`SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'summaries_%'`)
+        .all() as { name: string }[]
+    ).map((r) => r.name)
+    raw.close()
+    expect(names).toContain('summaries_covers')
+    expect(names).toContain('summaries_in_context')
+    expect(names).toContain('summaries_fingerprint')
   })
 })

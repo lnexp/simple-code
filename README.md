@@ -78,8 +78,8 @@ export SIMPLE_CODE_API_KEY=sk-...
 ```
 
 - **没有默认模型**：`provider`、`model`、`protocol`、`baseUrl`、`apiKey` 五项必填，每个模型必须写 `contextWindow`（上下文卸载的触发点由它推算）。缺一项启动即报错，不猜。
-- `baseUrl` 写到 `/v1` 之前为止，SC 自己拼 `/v1/chat/completions`。其他兼容这个路径的服务同样写法。
-- 三种协议：`openai-chat`、`anthropic-messages`、`openai-responses`。
+- `baseUrl` 写到路径前缀之前（通常就是根域名），SC 按协议自己拼 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 或 `/v1beta/models/...`。
+- 四种协议：`openai-chat`、`anthropic-messages`、`openai-responses`、`gemini`（Google 原生 SSE）。
 - `apiKey` 写 `${环境变量名}` 读环境变量，其余按字面量处理——别把密钥明文写进文件。
 - 完整示例（多 provider、推理档位、超时、记忆参数）见 [`settings.example.json`](settings.example.json)，顶部 `$comment` 逐项说明。
 
@@ -131,25 +131,27 @@ note 统一管理普通记录、教训、原则、目标、词条，使用 `"$SI
 和 `--type general|lesson|principle|goal|wiki`。旧项目的 `lessons/`、`principles/` 仍可原位读取，
 升级不自动搬迁；同名冲突会列出路径，不覆盖。旧 LESSON 命令已移除。
 
-当前 goal 的事、目标、边界和完成依据，以及按 LRU 入选的生效原则常驻；引用和经过按需读取。
-在 goal 文件头设 `current: true`，且 `status: active`，仅一个目标可为当前；读历史目标不切换当前目标。
-暂停/完成分别改 `status: paused/completed`。原则新写为 `candidate`，核实用户认可后才改为 `active`；
-被否决则 `superseded` 并保留依据。文件立即可读，常驻内容在既有压缩点刷新。
-四类共享 `memory.noteBudgetTokens`（默认 2100 估算 token），`memory.noteRatios` 默认
-35%/10%/20%/35%。当前目标超份额时可借其他类额度，总量不增、边界不截断。
+五类笔记共享一份**动态记忆索引**（`.simple-code/index.md`，agent 维护）：每条一行
+「名字 — 一句话」，六节分列（goal/原则/教训/note/skill/wiki），常驻进 system prompt 的只是
+这份索引，正文与经过按需 `NOTE read` / `SKILL read`。写入时程序自动把新条目收录到「note 索引」
+节尾（回执附当前估算），整理归反思任务；索引超 12k 会开轮派反思压回 ≤9.6k。缺 index.md 时代码
+机械收录全部非 superseded 条目生成初版；名字漏出索引会出警告（整词匹配，防止冒名）。
+在 goal 文件头设 `current: true`，且 `status: active`，仅一个目标可为当前；读历史目标不切换当前
+目标。暂停/完成分别改 `status: paused/completed`。原则新写为 `candidate`，核实用户认可后才改为
+`active`；被否决则 `superseded` 并保留依据。
+配置键 `memory.noteBudgetTokens`、`memory.noteRatios`（旧常驻预算）已退役，接受但不再使用。
 
 词条（`--type wiki`）由反思维护：一个机制一条，写它现在怎么工作、为什么这样、踩过的坑，每句带出处。
-目录页 `notes/wiki/index.md` 按大块分组、每条一行，整页常驻，不占上面的预算。读词条时，若头部
-`files` 里的文件在 `verified` 之后有新提交，开头会先提示；`note lint` 检查目录页漏列、链接和别名。
+目录随动态记忆索引的「## wiki 目录」节常驻，每条一行。读词条时，若头部
+`files` 里的文件在 `verified` 之后有新提交，开头会先提示；`note lint` 检查目录节漏列、链接和别名。
 
 ### 想得起来
 
-记住不难，难的是该用的时候想起来。SC 在两处主动提示，都以 `〔recall·async〕` 行贴在工具结果之后：
+记住不难，难的是该用的时候想起来。被动提示只剩一条通道（2026-12-08 recall 瘦身，选择器与关键词撞摘要撤了）：以 `〔recall·async〕` 行贴在工具结果之后——
 
-- **按话题**：你发消息后，一个副模型对照你的话，从五类 note、skills、events 的描述里挑出相关条目，并用它给出的关键词匹配历史摘要。
-- **按动作**：agent 执行命令时碰到某个文件或程序（比如改 `approval.ts`、跑 `gh`），描述里写到它的条目会被提示「先读这条」，行尾标「触及」。
+- **按动作**：agent 执行命令时碰到某个文件或程序（比如改 `approval.ts`、跑 `gh`），描述里写到它的条目会被提示「先读这条」，行尾标「触及」。主动可达靠 `MEMORY search`（跨 turns+summaries）与动态记忆索引（名字 — 一句话看得见）。
 
-只给线索，读不读由 agent 判断。这项**默认不开**：按话题挑条目每轮要多一次副模型请求，在配置里写 `"recall": { "mode": "on" }` 开启（按动作的提示也随它开关）。
+只给线索，读不读由 agent 判断。这项**默认开**（2026-12-09 拍板），纯动作匹配、零模型成本；想关在设置页「记忆线索」拨开关，或在配置里写 `"recall": { "mode": "off" }`。
 
 ### 约定
 
