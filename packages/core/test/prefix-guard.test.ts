@@ -360,7 +360,9 @@ async function workspace() {
         clipThresholdChars: 0,
         mergeFactor: 2,
         indexRatio: 0.001, // 配额极小：一有 2 条在场的 L0 就合——逼出合并路径
-        stubTokens: 1,
+        indexMinTokens: 0,
+        hotLeaves: 0,
+        warmLeaves: 0,
         idleSummarizeDelayMs: 0,
       },
     }),
@@ -714,7 +716,7 @@ describe('手动压缩（compactNow，2026-10-17）', () => {
     expect(prefixErrors(again)).toEqual([])
   })
 
-  it('运行中拒绝压缩；压缩进行中来的 send 拒绝且不进历史', async () => {
+  it('运行中拒绝压缩；压缩进行中来的 send 排队，压完开跑并进历史', async () => {
     const { dir, globalPath } = await bigWindow()
     const s = await openTool(dir, globalPath)
     for (let i = 1; i <= 3; i++) await collect(s.send(long(`第${i}个问题`)))
@@ -724,18 +726,60 @@ describe('手动压缩（compactNow，2026-10-17）', () => {
     await collect(busy)
 
     const pending = s.compactNow()
-    const refused = await collect(s.send('压缩途中插进来的'))
+    const sending = collect(s.send('压缩途中插进来的'))
     expect((await pending).ok).toBe(true)
+    const evs = await sending
     await s.close()
-    expect(
-      refused.filter((e) => e.type === 'error').map((e) => (e as { message: string }).message),
-    ).toEqual(['正在压缩上下文，稍等一两秒再发'])
+    expect(evs.filter((e) => e.type === 'error')).toEqual([])
+    expect(evs.some((e) => e.type === 'text_delta')).toBe(true)
     const db = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'), { readOnly: true })
     const hits = db
       .prepare("SELECT COUNT(*) AS n FROM messages WHERE content_json LIKE '%压缩途中插进来的%'")
       .get() as {
       n: number
     }
+    db.close()
+    expect(hits.n).toBe(1)
+  })
+
+  it('压缩中排队的 send 被 stop 取消：压完也不发、不进历史', async () => {
+    const { dir, globalPath } = await bigWindow()
+    const s = await openTool(dir, globalPath)
+    for (let i = 1; i <= 3; i++) await collect(s.send(long(`第${i}个问题`)))
+
+    const pending = s.compactNow()
+    const sending = collect(s.send('会被停止取消的消息'))
+    s.interrupt('stop')
+    expect((await pending).ok).toBe(true)
+    const evs = await sending
+    await s.close()
+    expect(evs).toEqual([])
+    const db = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'), { readOnly: true })
+    const hits = db
+      .prepare("SELECT COUNT(*) AS n FROM messages WHERE content_json LIKE '%会被停止取消的消息%'")
+      .get() as {
+      n: number
+    }
+    db.close()
+    expect(hits.n).toBe(0)
+  })
+
+  it('压缩中排队的 send 在会话 close 后被取消：不在已关的库上醒来开轮', async () => {
+    const { dir, globalPath } = await bigWindow()
+    const s = await openTool(dir, globalPath)
+    for (let i = 1; i <= 3; i++) await collect(s.send(long(`第${i}个问题`)))
+
+    const pending = s.compactNow()
+    const sending = collect(s.send('关闭时还在等压缩的消息'))
+    await s.close()
+    await pending
+    expect(await sending).toEqual([])
+    const db = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'), { readOnly: true })
+    const hits = db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM messages WHERE content_json LIKE '%关闭时还在等压缩的消息%'",
+      )
+      .get() as { n: number }
     db.close()
     expect(hits.n).toBe(0)
   })

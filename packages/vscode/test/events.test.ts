@@ -8,6 +8,7 @@ import {
   fmtTok,
   groupItems,
   hydrateItems,
+  patchFooter,
   reduce,
   type SingleItem,
   splitTurns,
@@ -188,6 +189,32 @@ describe('unloaded', () => {
     const notice = view.items.find((i) => i.kind === 'notice')
     expect(notice?.kind === 'notice' && notice.text.includes('超出模型上限')).toBe(true)
   })
+
+  it('**merge 触发不说「接近上限」**——后台合并生效与上下文满是两回事，且区分是否顺手归档原文', () => {
+    const withUnload = feed({
+      type: 'unloaded',
+      count: 2,
+      estimated: 50309,
+      reason: 'merge',
+      sinceMs: 135,
+    })
+    const n1 = withUnload.items.find((i) => i.kind === 'notice')
+    expect(n1?.kind === 'notice' && n1.text.includes('后台摘要已合并生效')).toBe(true)
+    expect(n1?.kind === 'notice' && n1.text.includes('2 条')).toBe(true)
+    expect(n1?.kind === 'notice' && n1.text.includes('接近上限')).toBe(false)
+
+    const zeroUnload = feed({
+      type: 'unloaded',
+      count: 0,
+      estimated: 50309,
+      reason: 'merge',
+      sinceMs: 135,
+    })
+    const n2 = zeroUnload.items.find((i) => i.kind === 'notice')
+    expect(n2?.kind === 'notice' && n2.text.includes('后台摘要已合并生效')).toBe(true)
+    expect(n2?.kind === 'notice' && n2.text.includes('0 条')).toBe(false)
+    expect(n2?.kind === 'notice' && n2.text.includes('接近上限')).toBe(false)
+  })
 })
 
 describe('思考块', () => {
@@ -241,6 +268,24 @@ describe('用量', () => {
     })
     const view = feed({ type: 'step_finish', usage: usage(100), contextTokens: 7000 })
     expect(view.lastTiming).toEqual({ ttftMs: 0, totalMs: 0, inputTokens: 100, outputTokens: 10 })
+  })
+
+  it('step_finish 记缓存倒计时起点 = 事件到达时刻（feed 用 Date.now 断不了精确值）', () => {
+    const usage = (input: number) => ({
+      inputTokens: input,
+      outputTokens: 10,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+      reasoningTokens: 0,
+    })
+    const v = reduce(
+      emptyView(),
+      { type: 'step_finish', usage: usage(100), contextTokens: 7000 },
+      1_234,
+    )
+    // 底栏「缓存 N 分」的计时起点：与 core
+    // markResponded 同一时刻（它在 yield step_finish 前一行调用）
+    expect(v.cacheAnchorAt).toBe(1_234)
   })
 })
 
@@ -340,12 +385,19 @@ describe('活动组分组（groupItems）', () => {
 })
 
 describe('thinking 块墙钟', () => {
-  it('reasoning_end 记 endedAt；没 end 就没有（运行中）', () => {
+  it('reasoning_end 记 endedAt；没 end 就没有（运行中）；没有字的空块收尾即删', () => {
     const running = feed({ type: 'reasoning_start' })
     const r1 = running.items.at(-1)
     expect(r1?.kind === 'reasoning' && r1.endedAt).toBeUndefined()
 
-    const done = feed({ type: 'reasoning_start' }, { type: 'reasoning_end' })
+    const empty = feed({ type: 'reasoning_start' }, { type: 'reasoning_end' })
+    expect(empty.items).toEqual([])
+
+    const done = feed(
+      { type: 'reasoning_start' },
+      { type: 'reasoning_delta', text: '想' },
+      { type: 'reasoning_end' },
+    )
     const r2 = done.items.at(-1)
     expect(r2?.kind === 'reasoning' && typeof r2.endedAt).toBe('number')
   })
@@ -373,6 +425,7 @@ describe('thinking 块墙钟', () => {
   it('被工具隔开的思考不合并', () => {
     const view = feed(
       { type: 'reasoning_start' },
+      { type: 'reasoning_delta', text: '想' },
       { type: 'reasoning_end' },
       { type: 'tool_input_start', id: 't1', name: 'bash' },
       { type: 'reasoning_start' }, // 第二块，还没 end
@@ -457,6 +510,112 @@ describe('一轮结束的计时', () => {
   })
 })
 
+describe('轮的 token 用量（页脚数据源）', () => {
+  const stepFinish = (over: {
+    inputTokens?: number
+    outputTokens?: number
+    cacheCreationInputTokens?: number
+    cacheReadInputTokens?: number
+  }): AgentEvent => ({
+    type: 'step_finish',
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+      reasoningTokens: 0,
+      ...over,
+    },
+    contextTokens: 1,
+  })
+
+  it('同一轮多次 step_finish 的 usage 相加，finishTurn 挂到末条 assistant', () => {
+    const view = feed(
+      { type: 'text_start' },
+      { type: 'text_delta', text: '先看看' },
+      { type: 'text_end' },
+      stepFinish({
+        inputTokens: 10,
+        outputTokens: 2,
+        cacheCreationInputTokens: 20,
+        cacheReadInputTokens: 70,
+      }),
+      { type: 'text_start' },
+      { type: 'text_delta', text: '答案' },
+      { type: 'text_end' },
+      stepFinish({ inputTokens: 30, outputTokens: 7, cacheReadInputTokens: 90 }),
+    )
+    const done = finishTurn(view)
+    const last = done.items.filter((i) => i.kind === 'assistant').at(-1)
+    expect(last?.kind === 'assistant' && last.usage).toEqual({
+      inputTokens: 40,
+      outputTokens: 9,
+      cacheCreationInputTokens: 20,
+      cacheReadInputTokens: 160,
+    })
+    expect(done.turnUsage).toBeNull()
+  })
+
+  it('下一轮重新累计，不带上轮的数', () => {
+    const first = finishTurn(
+      feed(
+        { type: 'text_start' },
+        { type: 'text_delta', text: '答一' },
+        stepFinish({ inputTokens: 5, outputTokens: 1 }),
+      ),
+    )
+    const second = finishTurn(
+      reduce(
+        reduce(reduce(first, { type: 'text_start' }, 1), { type: 'text_delta', text: '答二' }, 1),
+        stepFinish({ inputTokens: 9, outputTokens: 3 }),
+        1,
+      ),
+    )
+    const bubbles = second.items.filter((i) => i.kind === 'assistant')
+    expect(bubbles[0]?.kind === 'assistant' && bubbles[0].usage).toEqual({
+      inputTokens: 5,
+      outputTokens: 1,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    })
+    expect(bubbles[1]?.kind === 'assistant' && bubbles[1].usage).toEqual({
+      inputTokens: 9,
+      outputTokens: 3,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    })
+  })
+
+  it('patchFooter：宿主带来的 usage 覆盖本地；null 不抹掉本地已有的', () => {
+    const view = finishTurn(
+      feed(
+        { type: 'text_start' },
+        { type: 'text_delta', text: '答' },
+        stepFinish({ inputTokens: 5, outputTokens: 1 }),
+      ),
+    )
+    const bubbledUsage = (v: ChatView) => {
+      const b = v.items.filter((i) => i.kind === 'assistant').at(-1)
+      return b?.kind === 'assistant' ? b.usage : undefined
+    }
+    const host = {
+      inputTokens: 50,
+      outputTokens: 10,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 40,
+    }
+    const overridden = patchFooter(view, {
+      model: 'p/m',
+      finishedAt: 1,
+      elapsedMs: 1,
+      usage: host,
+    })
+    expect(bubbledUsage(overridden)).toEqual(host)
+    const kept = patchFooter(overridden, { model: null, finishedAt: 2, elapsedMs: 2, usage: null })
+    expect(bubbledUsage(kept)).toEqual(host)
+  })
+})
+
 /**
  * 类型层断言，没有运行时行为。
  *
@@ -519,6 +678,47 @@ describe('历史回放（hydrateItems）', () => {
     expect(footers[0]).toEqual(['old-model', 4321, 1789028417569])
     // 轮 2：没跑完（elapsedMs null），不编页脚
     expect(footers[1]).toEqual([undefined, undefined, undefined])
+  })
+
+  it('带 usage 的行：轮末 assistant 挂上累计用量；没有 usage 的轮不挂', () => {
+    const usage = {
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheCreationInputTokens: 30,
+      cacheReadInputTokens: 700,
+    }
+    const items = hydrateItems([
+      {
+        role: 'user' as const,
+        parts: [{ type: 'text' as const, text: '问一' }],
+        turnId: 1,
+        meta: { model: 'p/m', effort: null },
+        elapsedMs: 100,
+        finishedAt: 1000,
+        usage,
+      },
+      {
+        role: 'assistant' as const,
+        parts: [{ type: 'text' as const, text: '答一' }],
+        turnId: 1,
+        meta: { model: 'p/m', effort: null },
+        elapsedMs: 100,
+        finishedAt: 1000,
+        usage,
+      },
+      {
+        role: 'assistant' as const,
+        parts: [{ type: 'text' as const, text: '答二' }],
+        turnId: 2,
+        meta: { model: 'p/m', effort: null },
+        elapsedMs: 100,
+        finishedAt: 2000,
+        usage: null,
+      },
+    ])
+    const bubbles = items.filter((i) => i.kind === 'assistant')
+    expect(bubbles[0]?.kind === 'assistant' && bubbles[0].usage).toEqual(usage)
+    expect(bubbles[1]?.kind === 'assistant' && bubbles[1].usage).toBeUndefined()
   })
 
   it('一条消息里相邻的两段思考回放成一行，与实时流同口径', () => {
@@ -687,6 +887,39 @@ describe('历史回放（hydrateItems）', () => {
     )
     // 第一、三条是存根（文本版 / shell 版标记），只有中间的留下来
     expect(items).toEqual([{ kind: 'assistant', text: '正常回答' }])
+  })
+
+  it('新极简存根（2026-12-12 起 `# [已卸载]`，不挂路径）同样跳过', () => {
+    const items = hydrateItems(
+      msgs(
+        {
+          role: 'user',
+          parts: [{ type: 'text', text: 'cat a.py 的开头部分\n# [已卸载]' }],
+        },
+        { role: 'assistant', parts: [{ type: 'text', text: '正常回答' }] },
+      ),
+    )
+    expect(items).toEqual([{ kind: 'assistant', text: '正常回答' }])
+  })
+
+  it('整串 `# [已卸载]`（2026-12-12 输出整块清空）配对丢弃；单行正文末尾碰巧带字样不误伤', () => {
+    // 旧 STUB_MARKER 的 `\n?` 可选：`参考 # [已卸载]` 里字样前是空格不是
+    // 换行，照样命中——普通回答被当成存根凭空消失
+    const items = hydrateItems(
+      msgs(
+        {
+          role: 'assistant',
+          parts: [{ type: 'tool_call', id: 't1', name: 'bash', input: { command: 'ls -la' } }],
+        },
+        {
+          role: 'tool',
+          parts: [{ type: 'tool_result', toolCallId: 't1', output: '# [已卸载]', isError: false }],
+        },
+        { role: 'assistant', parts: [{ type: 'text', text: '参考 # [已卸载]' }] },
+      ),
+    )
+    // 命令是正常短命令、输出是占位 → 整条工具丢弃；正文那句不是存根，留下
+    expect(items).toEqual([{ kind: 'assistant', text: '参考 # [已卸载]' }])
   })
 
   it('tool 条目任意一侧是存根，整条丢弃', () => {
@@ -928,6 +1161,14 @@ describe('第三层折叠（splitTurns）', () => {
     expect(shape(view)).toEqual(['user', 'process(1)', 'assistant'])
   })
 
+  it('正文之后只带签名的空推理被删——最终回答留在 process 外面', () => {
+    const view = asked(
+      feed(tool('t1'), ...says('答案'), { type: 'reasoning_start' }, { type: 'reasoning_end' }),
+    )
+    expect(view.items.some((i) => i.kind === 'reasoning')).toBe(false)
+    expect(shape(view)).toEqual(['user', 'process(1)', 'assistant'])
+  })
+
   it('耗时取整轮的 elapsedMs；回放的历史没有就不显示', () => {
     const live = finishTurn(
       { ...asked(feed(tool('t1'), ...says('答'))), turnStartedAt: Date.now() - 800 },
@@ -1145,5 +1386,126 @@ describe('模型切换分割线（实时，model_switch 事件）', () => {
           : s.block.item.kind,
     )
     expect(shape).toEqual(['user', 'process', 'assistant', 'divider', 'user'])
+  })
+})
+
+describe('正文尾巴错流（R-C-R 尾段拼到正文）', () => {
+  const end = (): AgentEvent => ({
+    type: 'step_finish',
+    usage: {
+      inputTokens: 1,
+      outputTokens: 1,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+      reasoningTokens: 0,
+    },
+    contextTokens: 10,
+  })
+  const think = (text: string): AgentEvent[] => [
+    { type: 'reasoning_start' },
+    { type: 'reasoning_delta', text },
+    { type: 'reasoning_end' },
+  ]
+
+  it('实时：本步无工具、尾部是第二段 reasoning → 接到正文末尾，不再进思考', () => {
+    const view = feed(...think('想'), ...says('正文'), ...think('尾巴'), end())
+    expect(view.items.map((i) => i.kind)).toEqual(['reasoning', 'assistant'])
+    expect(view.items[1]).toMatchObject({ kind: 'assistant', text: '正文尾巴' })
+  })
+
+  it('实时：step_finish 之前不合并（还不知道它是不是最后一段）', () => {
+    const view = feed(...think('想'), ...says('正文'), ...think('尾巴'))
+    expect(view.items.map((i) => i.kind)).toEqual(['reasoning', 'assistant', 'reasoning'])
+  })
+
+  it('实时：第二段 reasoning 后又来正文（R-C-R-C）→ 不拼，照旧当思考', () => {
+    const view = feed(...think('想'), ...says('正文'), ...think('尾巴'), ...says('续'), end())
+    expect(view.items.map((i) => i.kind)).toEqual([
+      'reasoning',
+      'assistant',
+      'reasoning',
+      'assistant',
+    ])
+    expect(lastText(view)).toBe('续')
+  })
+
+  it('实时：本步有工具调用 → 不拼', () => {
+    const view = feed(
+      ...think('想'),
+      { type: 'tool_input_start', id: 't1', name: 'bash' },
+      ...says('正文'),
+      ...think('尾巴'),
+      end(),
+    )
+    expect(view.items.map((i) => i.kind)).toEqual(['reasoning', 'tool', 'assistant', 'reasoning'])
+    expect(view.items.at(-1)).toMatchObject({ kind: 'reasoning', text: '尾巴' })
+  })
+
+  it('实时：正文后的第一段 reasoning（本步前面没有 reasoning）→ 不拼', () => {
+    const view = feed(...says('正文'), ...think('尾巴'), end())
+    expect(view.items.map((i) => i.kind)).toEqual(['assistant', 'reasoning'])
+  })
+
+  it('实时：上一步的 reasoning 不算本步的「第二个」，不拼', () => {
+    const view = feed(
+      ...think('想一'),
+      ...says('正文一'),
+      end(),
+      ...says('正文二'),
+      ...think('尾巴'),
+      end(),
+    )
+    expect(view.items.map((i) => i.kind)).toEqual([
+      'reasoning',
+      'assistant',
+      'assistant',
+      'reasoning',
+    ])
+    expect(view.items.at(-1)).toMatchObject({ kind: 'reasoning', text: '尾巴' })
+  })
+
+  it('回放：parts 是 reasoning/text/reasoning 且无工具 → 拼到正文', () => {
+    const items = hydrateItems([
+      {
+        role: 'assistant',
+        parts: [
+          { type: 'reasoning', text: '想' },
+          { type: 'text', text: '正文' },
+          { type: 'reasoning', text: '尾巴' },
+        ],
+      },
+    ])
+    expect(items).toEqual([
+      { kind: 'reasoning', text: '想' },
+      { kind: 'assistant', text: '正文尾巴' },
+    ])
+  })
+
+  it('回放：消息带工具调用 → 不拼', () => {
+    const items = hydrateItems([
+      {
+        role: 'assistant',
+        parts: [
+          { type: 'reasoning', text: '想' },
+          { type: 'text', text: '正文' },
+          { type: 'tool_call', id: 't1', name: 'bash', input: { command: 'ls' } },
+          { type: 'reasoning', text: '尾巴' },
+        ],
+      },
+    ])
+    expect(items.at(-1)).toMatchObject({ kind: 'reasoning', text: '尾巴' })
+  })
+
+  it('回放：正文后只有第一段 reasoning → 不拼', () => {
+    const items = hydrateItems([
+      {
+        role: 'assistant',
+        parts: [
+          { type: 'text', text: '正文' },
+          { type: 'reasoning', text: '尾巴' },
+        ],
+      },
+    ])
+    expect(items.map((i) => i.kind)).toEqual(['assistant', 'reasoning'])
   })
 })

@@ -1,5 +1,6 @@
 import type { SettingsEdit, SettingsView } from '@simple-code/core'
-import type { GatewayCheck } from '../src/protocol.ts'
+import type { GatewayChats, GatewayCheck } from '../src/protocol.ts'
+import { AssistantSection } from './settings-assistant.tsx'
 import { ModelSection } from './settings-models.tsx'
 import type { Nav, RobotState, Section } from './settings-shared.tsx'
 import {
@@ -28,11 +29,15 @@ const SECTIONS: { id: Section; label: string }[] = [
 const PUSH_SECTION = { id: 'push', label: '飞书推送' } as const
 /** mac 上才有（robot !== null）——机器人插件只发 mac 版 */
 const ROBOT_SECTION = { id: 'robot', label: '桌面机器人' } as const
+/** 个人助手分区（12-07）：view.assistant 投影到位就显示（挨着飞书推送） */
+const ASSISTANT_SECTION = { id: 'assistant', label: '个人助手' } as const
 
 type MainProps = {
   view: SettingsView
   section: Section
   busy: boolean
+  /** 写回回执：分区顶部的 serverError 由它派生；助手分区还用它认自己的保存 */
+  result: { nonce: number; ok: boolean; error: string | null }
   serverError: string | null
   onSection: (section: Section) => void
   onWrite: (edit: SettingsEdit) => void
@@ -43,6 +48,10 @@ type MainProps = {
   check: GatewayCheck | null
   checking: boolean
   onCheck: () => void
+  /** 个人助手分区（12-07）：群列表的加载态与结果 */
+  chats: GatewayChats | null
+  chatsBusy: boolean
+  onChats: () => void
   /** 桌面机器人分区（2026-11-18）：null = 非 mac，整个分区不显示 */
   robot: RobotState
   onRobot: (on: boolean) => void
@@ -57,6 +66,7 @@ export function SettingsMain(props: MainProps) {
   const sections = [
     ...SECTIONS,
     ...(push === null ? [] : [PUSH_SECTION]),
+    ...(view.assistant === null ? [] : [ASSISTANT_SECTION]),
     ...(robot === null ? [] : [ROBOT_SECTION]),
   ]
   return (
@@ -124,6 +134,10 @@ function SectionBody({
   check,
   checking,
   onCheck,
+  chats,
+  chatsBusy,
+  onChats,
+  result,
   onNav,
 }: MainProps) {
   switch (section) {
@@ -155,6 +169,21 @@ function SectionBody({
         <ModelSection view={view} onNav={onNav} />
       ) : (
         <RobotSection robot={robot} onRobot={onRobot} onInstall={onRobotInstall} />
+      )
+    case 'assistant':
+      // 停在这一项时宿主没接路径（推来 null）→ 退回模型分区的内容
+      return view.assistant === null ? (
+        <ModelSection view={view} onNav={onNav} />
+      ) : (
+        <AssistantSection
+          assistant={view.assistant}
+          busy={busy}
+          onWrite={onWrite}
+          result={result}
+          chats={chats}
+          chatsBusy={chatsBusy}
+          onChats={onChats}
+        />
       )
   }
 }

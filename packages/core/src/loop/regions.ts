@@ -1,5 +1,7 @@
 import type { Message, Part, Request } from '../llm/types.ts'
+import { DYN_INDEX_SECTION_HEADER } from '../tools/dyn-index.ts'
 import { SUMMARY_TAG } from './assemble.ts'
+import { PROJECT_AGENTS_SECTION_LEAD, USER_AGENTS_SECTION_LEAD } from './system-sections.ts'
 import { estimateTokens } from './tokens.ts'
 import { isStubbed } from './unload.ts'
 
@@ -16,8 +18,20 @@ import { isStubbed } from './unload.ts'
  * 而那个落点每轮都变，记了也没法跟配额比。
  */
 export type RegionSizes = {
-  /** ① system prompt + 工具定义。它们不在 messages 里，`contextUsage` 数不到 */
+  /** ① 常驻区减索引：内建段 + 两份 AGENTS.md + 工具定义。它们不在 messages 里，
+   *  `contextUsage` 数不到（动态记忆索引段单列在 `dynIndex`） */
   overhead: number
+  /** overhead 的拆分明细（不进 REGION_KEYS、不参与和守恒）：用户级
+   *  ~/.simple-code/AGENTS.md 段（含引导句） */
+  userAgents: number
+  /** overhead 的拆分明细：项目级 AGENTS.md 段 */
+  projectAgents: number
+  /** overhead 的拆分明细：工具定义 */
+  tools: number
+  /** ① 动态记忆索引段：system 里从 `DYN_INDEX_SECTION_HEADER` 起到末尾。
+   *  常驻区唯一随时间自动增长的大块（本仓曾占 overhead 的 45.5%），拆出来
+   *  才看得出常驻区变肥是谁涨的；无索引的项目（单测/新目录）为 0 */
+  dynIndex: number
   /** ② 索引区·冷：内部节点（L1+）。判据：详情行的 foldPaths 折叠签名「（共 N 个）」 */
   cold: number
   /** ② 索引区·温：L0 无正文——只有 开头/摘要/详情 行 */
@@ -32,9 +46,19 @@ export type RegionSizes = {
   live: number
 }
 
-const REGION_KEYS = ['overhead', 'cold', 'warm', 'hot', 'stub', 'floor', 'live'] as const
+const REGION_KEYS = [
+  'overhead',
+  'dynIndex',
+  'cold',
+  'warm',
+  'hot',
+  'stub',
+  'floor',
+  'live',
+] as const
 
-/** 七个区之和 = 这份请求的估算输入（输出预留不算）。面板 ctx-panel 的 estimateOf 同口径 */
+/** 八个区之和 = 这份请求的估算输入（输出预留不算）。面板 ctx-panel 的 estimateOf 同口径。
+ *  老 regions.jsonl 行缺 dynIndex 时当 0 算，与新面板的过渡期口径一致 */
 export const regionsEstimate = (sizes: Partial<Record<keyof RegionSizes, unknown>>): number =>
   REGION_KEYS.reduce((sum, key) => {
     const v = sizes[key]
@@ -66,8 +90,14 @@ export function usageRatio(estimate: number, real: unknown): number | null {
  * session 层，跨不过来。`isStubbed` 那边同样是按文本判的，两处口径一致。
  */
 export function regionSizes(request: Request, floor?: ReadonlySet<Message>): RegionSizes {
+  const { base, userAgents, projectAgents, dynIndex } = splitSystem(request.system)
+  const tools = toolsTokens(request)
   const sizes: RegionSizes = {
-    overhead: overheadTokens(request),
+    overhead: base + userAgents + projectAgents + tools,
+    userAgents,
+    projectAgents,
+    tools,
+    dynIndex,
     cold: 0,
     warm: 0,
     hot: 0,
@@ -128,6 +158,34 @@ export const isStubMessage = (message: Message): boolean =>
  * `JSON_CHARS_PER_TOKEN`）。按 4 算会低估一半，而 `reservedTokens` 的默认值
  * 本来就是拍的，用一个已知偏低的数去验它等于白验。
  */
-const overheadTokens = (request: Request): number =>
-  estimateTokens({ type: 'text', text: request.system }) +
+/**
+ * system 按段切成四块：内建段（含助手角色）/ 用户级 AGENTS.md / 项目级
+ * AGENTS.md / 动态记忆索引段（2026-12-15 拆 AGENTS 明细）。拼接顺序见
+ * session.ts systemPrompt；引导句与 session.ts 共用 system-sections.ts，改字
+ * 两边同步。切点都用 lastIndexOf：真实段永远在 system 末尾按序排列，AGENTS
+ * 正文偶然引用引导句/节标题只会匹配到正文里那次的后一个。估算器逐字符线性
+ * 求和（tokens.ts estimateText，无取整），四段之和严格等于整段——守恒靠它；
+ * 切点歪了只影响明细归属，不会让总量漏算
+ */
+const splitSystem = (
+  system: string,
+): { base: number; userAgents: number; projectAgents: number; dynIndex: number } => {
+  const dynIdx = system.lastIndexOf(DYN_INDEX_SECTION_HEADER)
+  const head = dynIdx < 0 ? system : system.slice(0, dynIdx)
+  const projectIdx = head.lastIndexOf(PROJECT_AGENTS_SECTION_LEAD)
+  const projectAt = projectIdx < 0 ? head.length : projectIdx
+  const userIdx = head.lastIndexOf(
+    USER_AGENTS_SECTION_LEAD,
+    projectIdx < 0 ? head.length : projectIdx,
+  )
+  const tok = (text: string): number => estimateTokens({ type: 'text', text })
+  return {
+    base: tok(head.slice(0, userIdx < 0 ? projectAt : userIdx)),
+    userAgents: userIdx < 0 ? 0 : tok(head.slice(userIdx, projectAt)),
+    projectAgents: projectIdx < 0 ? 0 : tok(head.slice(projectAt)),
+    dynIndex: dynIdx < 0 ? 0 : tok(system.slice(dynIdx)),
+  }
+}
+
+const toolsTokens = (request: Request): number =>
   estimateTokens({ type: 'tool_call', id: '', name: '', input: request.tools })

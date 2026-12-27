@@ -116,6 +116,23 @@ describe('写放大清洗迁移', () => {
     expect(text.endsWith(NOTICE)).toBe(true)
   })
 
+  it('**新极简形态（2026-12-12 起 `\\n# [已卸载]`）的叠层也折叠成一个**', async () => {
+    // 补上次门禁记下的覆盖缺口：极简占位不挂路径，旧正则若把「完整内容见」
+    // 写成必选会漏掉它
+    const MINI = '\n# [已卸载]'
+    const dir = await dirtyDb((db) => {
+      insert(db, 1, 'live', `正文${MINI.repeat(10)}`)
+    })
+    const before = rows(dir)[0]?.content_json ?? ''
+    // 前提：脏数据真的叠了 10 个，否则下面测的是空集
+    expect(before.split('已卸载').length - 1).toBe(10)
+
+    openStore(dir).close()
+
+    const text = JSON.parse(rows(dir)[0]?.content_json ?? '').parts[0].text as string
+    expect(text).toBe(`正文${MINI}`)
+  })
+
   it('**正文中间的通知不动，只折叠结尾那串**——`$` 锚点', async () => {
     // 模型 cat 归档、或 grep 卸载标记时，工具输出的**正文里**就会带着真通知
     // （真换行开头）。判据来自 clip 的行为：它只往末尾追加，所以只有结尾

@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 /**
  * 2026-09-29 实案：bin 拿 process.cwd() 当工作区根，bash 先 cd 进子目录后
- * apply-patch 报「不存在」、note/lesson/event/skill read 报找不到。这里真起
+ * apply-patch 报「不存在」、note/lesson/skill read 报找不到。这里真起
  * bin 进程、cwd 放在子目录，测的是各 bin 的接线（找根本身在 core 测）。
  */
 const repo = resolve(import.meta.dirname, '../../..')
@@ -28,11 +28,6 @@ beforeAll(() => {
     join(sc, 'lessons', 'l1.md'),
     '---\nname: l1\ndescription: 描述 l1\n---\n# 教训 l1\n\n## 症状\n症状 l1\n',
   )
-  mkdirSync(join(sc, 'events'))
-  writeFileSync(
-    join(sc, 'events', 'e1.md'),
-    '---\nname: e1\ndescription: 描述 e1\n---\n# e1 — 描述 e1\n',
-  )
   mkdirSync(join(sc, 'skills', 's1'), { recursive: true })
   writeFileSync(
     join(sc, 'skills', 's1', 'SKILL.md'),
@@ -53,10 +48,9 @@ const run = (name: string, args: string[], input?: string) =>
   })
 
 describe('bin 在子目录下认工作区根', () => {
-  it('note / lesson / event / skill read 找得到', () => {
+  it('note / lesson / skill read 找得到', () => {
     expect(run('note', ['read', 'n1']).stdout).toContain('正文 n1')
     expect(run('note', ['read', 'l1', '--type', 'lesson']).stdout).toContain('症状 l1')
-    expect(run('event', ['read', 'e1']).stdout).toContain('描述 e1')
     expect(run('skill', ['read', 's1']).stdout).toContain('正文 s1')
   }, 60_000)
 

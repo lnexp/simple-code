@@ -382,3 +382,18 @@ describe('multi 同质 external_dir 的批量 always（2026-09-21 方案 1）', 
     }
   })
 })
+
+describe('AST 路径：rm 硬拒（家目录/根/顶层系统目录）', () => {
+  it('$() 子命令、引号、cd 后的相对路径同样命中', () => {
+    denied('echo $(rm -rf /)', '根目录')
+    denied('echo file_$(rm -rf ~)', '家目录')
+    denied('cd ~ && rm -rf .', '家目录')
+    denied('rm -rf "/etc"', '顶层目录')
+    denied('rm -rf /tmp; echo done', '顶层目录')
+  })
+  it('heredoc 字面量与项目内目标不误伤', () => {
+    allow(`cat <<'EOF'\nrm -rf /\nEOF`)
+    allow('rm -rf build')
+    allow('rm -rf src/a.ts')
+  })
+})

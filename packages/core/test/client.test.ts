@@ -151,8 +151,13 @@ describe('sendRequest', () => {
     expect(String(calls[0]?.init.body)).not.toContain(KEY)
   })
 
-  it('三个协议走同一条发送路径', async () => {
-    for (const name of ['anthropic-messages', 'openai-chat', 'openai-responses'] as const) {
+  it('四个协议走同一条发送路径', async () => {
+    for (const name of [
+      'anthropic-messages',
+      'gemini',
+      'openai-chat',
+      'openai-responses',
+    ] as const) {
       const protocol = resolveProtocol(name)
       const { calls, stream } = send(protocol, new Response(bodyOf(''), { status: 200 }))
       // 空 body 没有终止事件，带断流校验的协议会抛——本用例只验

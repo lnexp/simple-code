@@ -37,6 +37,7 @@ const fakeTaskSession = (events: { type: string; text?: string }[]): Session =>
     historyRows: () => [],
     historyRowsWindowed: () => ({ rows: [], floor: null }),
     lastTurnError: () => null,
+    lastResponseAt: () => null,
     isRunning: () => false,
     takeTaskResults: () => 0,
     interrupt: () => {},
@@ -75,6 +76,7 @@ const fakeMainSession = (): Session =>
     historyRows: () => [],
     historyRowsWindowed: () => ({ rows: [], floor: null }),
     lastTurnError: () => null,
+    lastResponseAt: () => null,
     isRunning: () => false,
     takeTaskResults: () => 0,
     interrupt: () => {},
@@ -257,5 +259,57 @@ describe('跨项目任务回执（origin 分流）', () => {
     expect(h2.xPosted()[0]?.status).toBe('被停止（窗口重载打断）')
     expect(h2.xPosted()[0]?.origin).toEqual(ORIGIN)
     expect(manifestOf(folder).callback).toBe('done')
+  })
+})
+
+describe('跨项目续派（sendByOrigin，12-12）', () => {
+  it('origin 匹配 → 发消息、该轮跑完自动经 sendXResult 以状态「回复」回传', async () => {
+    const h = originHarness({})
+    h.bridge.handle({ type: 'ready' })
+    await settle()
+    await h.bridge.dispatchFromAgent({ brief: '跨查某库', owner: '', origin: ORIGIN.folder })
+    await settleN()
+    expect(h.xPosted()).toHaveLength(1)
+    expect(h.xPosted()[0]?.status).toBe('完成')
+    // 续派（助手目录经网关 xsend 转来）：跑着/停着都发得进
+    const err = h.bridge.taskSendByOrigin('跨查某库', '〔task-send〕再查一下 X', ORIGIN.folder)
+    expect(err).toBe(null)
+    await settleN(12)
+    expect(h.xPosted()).toHaveLength(2)
+    expect(h.xPosted()[1]?.task).toBe('跨查某库')
+    expect(h.xPosted()[1]?.status).toBe('回复')
+    expect(h.xPosted()[1]?.reply).toBe('查完了：结论在此')
+  })
+
+  it('origin 带尾斜杠也认（比对按 resolve）', async () => {
+    const h = originHarness({})
+    h.bridge.handle({ type: 'ready' })
+    await settle()
+    await h.bridge.dispatchFromAgent({ brief: '跨查某库', owner: '', origin: ORIGIN.folder })
+    await settleN()
+    const err = h.bridge.taskSendByOrigin('跨查某库', '续', `${ORIGIN.folder}/`)
+    expect(err).toBe(null)
+    await settleN(12)
+    expect(h.xPosted()).toHaveLength(2)
+  })
+
+  it('非自己派出的（本地任务无 origin）→ 拒；任务不存在 → 拒；都不发轮', async () => {
+    const h = originHarness({})
+    h.bridge.handle({ type: 'ready' })
+    await settle()
+    await h.bridge.dispatchFromAgent({ brief: '本地调研', owner: '' })
+    await settleN()
+    expect(h.bridge.taskSendByOrigin('本地调研', '续', ORIGIN.folder)).toBe(
+      '不是你派出的跨项目任务',
+    )
+    expect(h.bridge.taskSendByOrigin('没有的任务', '续', ORIGIN.folder)).toContain(
+      '没有任务「没有的任务」',
+    )
+    expect(h.bridge.taskSendByOrigin('本地调研', '续', '/w/别的助手目录')).toBe(
+      '不是你派出的跨项目任务',
+    )
+    await settleN(4)
+    expect(h.xPosted()).toEqual([]) // 本地任务的回调照旧走信箱（已有一条），不走网关
+    expect(mailbox(h.folder)).toHaveLength(1)
   })
 })

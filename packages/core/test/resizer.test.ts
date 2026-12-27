@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  enforceImageTotalBudget,
   type Photon,
   resizeImageParts,
   stripImagesWhenUnsupported,
@@ -223,5 +224,73 @@ describe('tool_result 附图（洞①②回归：字段不是 part，曾被 stri
     const part = msg?.parts[0] as { images?: unknown; output?: string } | undefined
     expect(part?.images).toBeUndefined()
     expect(part?.output).toContain('image omitted')
+  })
+})
+
+describe('enforceImageTotalBudget', () => {
+  const TOO_LARGE = '[图片已省略：单次请求体积超过上限]'
+  const tr = (images: ImagePart[], output = '看图') =>
+    ({ type: 'tool_result' as const, toolCallId: 'c', output, isError: false, images }) as Part
+
+  it('总字节没超线：原样返回，数组与消息引用都不换', () => {
+    const messages: Message[] = [{ role: 'user', parts: [image('AAAA')] }]
+    expect(enforceImageTotalBudget(messages, 4)).toBe(messages)
+  })
+
+  it('超线从最老的图开始换占位文本，降到线内即停，后面的消息引用不换', () => {
+    const a: Message = { role: 'user', parts: [image('AAAA')] }
+    const b: Message = { role: 'user', parts: [image('AAAA')] }
+    const c: Message = { role: 'user', parts: [image('AAAA')] }
+    const out = enforceImageTotalBudget([a, b, c], 8)
+    expect(out[0]?.parts[0]).toEqual({ type: 'text', text: TOO_LARGE })
+    expect(out[1]).toBe(b)
+    expect(out[2]).toBe(c)
+  })
+
+  it('tool_result 的图丢一部分：留剩下的图、append 占位注脚', () => {
+    const msg: Message = { role: 'tool', parts: [tr([image('AAA'), image('BBB')])] }
+    const out = enforceImageTotalBudget([msg], 3)
+    const part = out[0]?.parts[0]
+    if (part?.type !== 'tool_result') throw new Error('应为 tool_result')
+    expect(part.images).toHaveLength(1)
+    expect(part.images?.[0]?.data).toBe('BBB')
+    expect(part.output).toBe(`看图\n${TOO_LARGE}`)
+  })
+
+  it('tool_result 的图全丢掉：images 字段去掉，每张一行占位', () => {
+    const msg: Message = { role: 'tool', parts: [tr([image('AAA'), image('BBB')])] }
+    const out = enforceImageTotalBudget([msg], 0)
+    const part = out[0]?.parts[0]
+    if (part?.type !== 'tool_result') throw new Error('应为 tool_result')
+    expect('images' in part).toBe(false)
+    expect(part.output).toBe(`看图\n${TOO_LARGE}\n${TOO_LARGE}`)
+  })
+
+  it('两种携带通道都算进总量：最老的 tool_result 图先丢，再丢后面的 image part', () => {
+    const a: Message = { role: 'tool', parts: [tr([image('AAA')])] }
+    const b: Message = { role: 'user', parts: [image('BBB')] }
+    const out = enforceImageTotalBudget([a, b], 0)
+    const part = out[0]?.parts[0]
+    if (part?.type !== 'tool_result') throw new Error('应为 tool_result')
+    expect(part.output).toContain(TOO_LARGE)
+    expect(out[1]?.parts[0]).toEqual({ type: 'text', text: TOO_LARGE })
+  })
+})
+
+describe('resizeImageParts 总字节上限', () => {
+  it('40 张 512px 图（base64 合计 > 40MiB）→ 最老一张换占位，其余原样', async () => {
+    const big = makePng(512, 512, mulberry32(1)).toString('base64')
+    // 40 × 1,049,672 字符 = 41.99MB > 40MiB（41,943,040）
+    const messages: Message[] = Array.from({ length: 40 }, () => ({
+      role: 'user' as const,
+      parts: [image(big)],
+    }))
+    const out = await resizeImageParts(messages)
+    expect(out[0]?.parts[0]).toEqual({
+      type: 'text',
+      text: '[图片已省略：单次请求体积超过上限]',
+    })
+    expect(out[1]).toBe(messages[1])
+    expect(out[39]).toBe(messages[39])
   })
 })

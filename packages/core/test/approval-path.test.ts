@@ -56,6 +56,7 @@ beforeAll(async () => {
   ])
     touch(join(HOME, f))
   symlinkSync(OTHER, join(ROOT, 'link-out'))
+  symlinkSync(HOME, join(ROOT, 'link-home'))
 })
 afterAll(() => {
   for (const d of [ROOT, OTHER, HOME]) rmSync(d, { recursive: true, force: true })
@@ -232,6 +233,24 @@ describe('.. 按当前目录与真实路径解析', () => {
   it('不能借项目内路径用 .. 逃出去', () => {
     expect(judge('echo x > .simple-code/tmp/../../../x').kind).toBe('ask')
     external(`cat ${HOME}/.simple-code/../.ssh/id_rsa`)
+  })
+})
+
+describe('rm 硬拒：家目录/根/顶层系统目录（真目录 + symlink）', () => {
+  it('指向家目录的 symlink 命中硬拒；指向普通外目录照旧 ask', () => {
+    denied('rm -rf link-home')
+    expect(judge('rm -rf link-out').kind).toBe('ask')
+  })
+  it('$HOME 环境变量展开后命中（夹具 HOME 是临时目录）', () => {
+    denied('rm -rf $HOME')
+    denied('rm -rf ${HOME}/')
+    expect(judge('rm -rf $HOME/x').kind).toBe('ask')
+  })
+  it('cd 进家目录后的相对路径命中', () => {
+    denied(`cd ${HOME} && rm -rf .`)
+  })
+  it('批过目录键也罩不住（硬拒在路径判定之前）', () => {
+    denied('rm -rf $HOME', { alwaysPaths: [HOME] })
   })
 })
 

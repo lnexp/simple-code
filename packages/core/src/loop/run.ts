@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import type { AgentEvent } from '../events.ts'
 import { LLMStreamError } from '../llm/protocol.ts'
 import { resizeImageParts, stripImagesWhenUnsupported, thumbnailDataUrl } from '../llm/resizer.ts'
@@ -15,6 +16,7 @@ import type {
   Usage,
 } from '../llm/types.ts'
 import { logRun } from '../runlog.ts'
+import { MEMORY_RELATIVE } from '../session/store.ts'
 import type { RawSink, Tool, ToolContext, ToolOutput } from '../tools/types.ts'
 import {
   type Accumulator,
@@ -27,14 +29,21 @@ import {
   type AsyncCue,
   assembleContext,
   emittedSummaries,
-  hotSummaryIds,
   type LiveMessage,
   type Summary,
+  type SummaryLite,
   type UnloadedRef,
 } from './assemble.ts'
+import {
+  generateHandoff,
+  HANDOFF_MIN_BUDGET_TOKENS,
+  HANDOFF_PROMPT,
+  type Handoff,
+} from './handoff.ts'
+import { selectHotWithBodies } from './index-zones.ts'
 import { hasPendingToolCalls, hasUnansweredUserInput, normalizeWithOrigin } from './normalize.ts'
 import { PrefixBrokenError, type PrefixGuard } from './prefix-guard.ts'
-import { isStubMessage, type RegionSizes, regionSizes } from './regions.ts'
+import { isStubMessage, type RegionSizes, regionSizes, regionsEstimate } from './regions.ts'
 import { relayHit, relaySave } from './relay-cache.ts'
 import {
   findRepeatedSuffix,
@@ -43,7 +52,7 @@ import {
   RepetitionDetectedError,
 } from './repetition.ts'
 import type { StreamEvent } from './retry.ts'
-import { activateBeyondStubZone } from './summarize.ts'
+import { activateBeyondFloor } from './summarize.ts'
 import {
   inputBudget as budgetOf,
   contextUsage,
@@ -130,6 +139,13 @@ export type LoopDeps = {
    * 回收。session 的实现复用 summarizeIdle（自带并发闸）；不给就跳过
    */
   kickSummary?: () => void
+  /**
+   * 手动压缩（manual）收尾钩子（2026-12-18）：拉段/卸载/摘要进场完成后同步
+   * 跑一轮合并，随后本层无条件走一次 applyPendingMerges（内置 O(1) 无活预检）
+   * 立刻生效——避免点完手动压缩反而因刚拉进大量 L0 涨到 20k+、要等下次压缩点才降。
+   * 仅 manual 路径调；常规运行路径不阻塞主请求。
+   */
+  mergeAfterCompact?: () => Promise<void>
   /** 时钟，计 request_timing 用。生产是 Date.now，注入是为了测试能钉死数值 */
   now: () => number
   maxIterations: number
@@ -184,14 +200,10 @@ export type MemoryDeps = {
    * 的单位**（p90/p50 = 11 倍）。
    */
   floorTokens: number
-  /** 存根区 token 上界（compaction-v2 §0.4，与 stubSteps 先到先停） */
-  stubTokens: number
-  /** 存根区 step 数上界（compaction-v2 §0.4，位置制：数实际存在的 step） */
-  stubSteps: number
   /**
    * 估算 → 真实的换算系数（regions.ts usageRatio，本会话最近一次拿到 usage
-   * 的请求算出来的）。floorTokens/stubTokens 是真实 token，量它们的是估算，
-   * 比较前额度除以它。只在压缩点被读（卸载/进场画线），系数每请求变也不
+   * 的请求算出来的）。floorTokens 是真实 token，量它的是估算，比较前额度
+   * 除以它。只在压缩点被读（卸载/进场画线），系数每请求变也不
    * 碰前缀不变式。缺省 = 1（不校准；测试夹具与没有 usage 的场合）
    */
   tokenRatio?: () => number
@@ -206,11 +218,8 @@ export type MemoryDeps = {
   safetyMargin: number
   /** normalizeHistory 增删消息后同步归属数组（提案 §1.5 补记） */
   remap: (origin: (number | null)[]) => void
-  /** 裁剪后保留的头部字符数（命令；输出没配头尾时也用它） */
+  /** 命令首行的截断上限（输出整块清空，不用它） */
   keepHeadChars: number
-  /** 输出留头/留尾字符数（两个都配才生效，见 unload.ts ClipOptions） */
-  outputHeadChars?: number | undefined
-  outputTailChars?: number | undefined
   /** 工具输入输出超过这么多字符才裁。低于它原样保留（提案 §4.2） */
   clipThresholdChars: number
   /**
@@ -240,31 +249,33 @@ export type MemoryDeps = {
   activateSummary: (stepId: number) => boolean
   /** 可见的全部摘要行（含离场的、已被替代的）。进场判定要用离场的 ready 行 */
   summaries: () => Summary[]
+  /** 进场判定只需要轻量列（不读 text/head/archive_path）。没传 = 回落 summaries() */
+  summariesLite?: () => SummaryLite[]
   /** 只取在场行，拼装用（大库每步省掉几次全表读）。没传 = 回落 summaries()
    *  （测试替身）——拼装自己按 inContext 过滤，两者渲染结果一样 */
   inContextSummaries?: () => Summary[]
   /** recall 线索行（cue.ts）：turn → 成品行。装配渲染的唯一数据源，
    *  落库在 send 入口、算一次冻结——在这里现算会破前缀（重装配字节要一致） */
   cues: () => ReadonlyMap<number, readonly string[]>
-  /** recall 选择器的轮内注入：stepId → 锚点。同 cues，落库冻结、装配渲染 */
+  /** 轮内注入：stepId → 锚点（async_cues）。同 cues，落库冻结、装配渲染 */
   asyncCues?: () => ReadonlyMap<number, AsyncCue>
   /**
-   * 发请求前问一次：选择器结果到了就锚在这里落库（每轮至多一次，没到就
+   * 发请求前问一次：touch 结果到了就锚在这里落库（每步至多一次，没到就
    * 等下一个 step）。只在末条是工具结果时问——模型已经开始动手，危险动作
    * 都在这之后（recall-llm-selector.md §4）
    */
   offerAsyncCue?: (anchor: { turnId: number; stepId: number; after: number }) => void
   /** 这几条摘要的叶子正文，按 summary id。查不到的不在返回值里（走温区渲染） */
   leafBodies: (summaries: Summary[]) => Map<number, string>
-  /** 热区留几条展开正文（§4.4）。实测取 8，账见 schema.ts 的 hotLeaves */
+  /** 热区固定留几条展开正文（schema.ts 的 hotLeaves，默认 4） */
   hotLeaves: number
-  /** 热区降级一次降几条。**必须成批**，否则每轮破 ③ 的缓存（§4.7 硬约束一） */
-  demoteBatch: number
+  /** 热区正文 token 上限（schema.ts 的 hotTokens，默认 1800）；超出从最老收缩 */
+  hotTokens: number
   /** false = 摘要不进装配（summary-on-demand.md，压缩换召回）。生成/合并/
    *  落盘照旧，只是发请求的上下文里没有索引区成员。**函数不是值**（2026-11-03）：
    *  上下文面板的开关切换后下一轮就要生效，deps 是构造时快照，值传过去就死了 */
   summaryInContext?: () => boolean | undefined
-  /** 已卸载 step id 集合（官方口径，存根段水位同款）。lean 装配按它滤
+  /** 已卸载 step id 集合（官方口径，store.ts unloadedSteps 同款）。lean 装配按它滤
    *  「已卸载 step 的全部消息」——对话文字没有存根标记，只有身份能判。
    *  没传 = 回落 isStubMessage 文本判据（fixture/ephemeral） */
   unloadedSteps?: () => Set<number>
@@ -301,6 +312,12 @@ export type MemoryDeps = {
    */
   applyMerges: () => Set<number>
   /** applyMerges 之后修剪内存存根，turn 归属缓存跟着缩 */
+  /** 超预算预压缩交接：读取当前 owner 的交接快照（null = 无）。可选，单测不传即不启用 */
+  handoff?: () => Handoff | null
+  /** 写入/覆盖当前 owner 的交接快照。提供它即开启 over 压缩前的预压缩交接 */
+  saveHandoff?: (handoff: Handoff) => void
+  /** 清空当前 owner 的交接快照（stale 压缩点、任务关闭、或新 over 交接失败时） */
+  clearHandoff?: () => void
 }
 
 export type LoopContext = {
@@ -473,7 +490,7 @@ export async function* run(ctx: LoopContext): AsyncIterable<AgentEvent> {
         ? { stack: error.stack.split('\n').slice(0, 12).join('\n') }
         : {}),
     })
-    // fd 压力观测（2026-11-04，南夷非日志）：EBADF/EMFILE/流错误同窗连环，
+    // fd 压力观测（2026-11-04 真机日志）：EBADF/EMFILE/流错误同窗连环，
     // 指向进程 fd 峰值。出错瞬间数一次 /dev/fd——下次日志看曲线是持续
     // 爬升（泄漏）还是锯齿摸顶（峰值）。fd 耗尽时 readdir 自身也会失败，
     // 失败记 -1，不拦本来的错误上报
@@ -753,6 +770,7 @@ async function* runStep(ctx: LoopContext): AsyncIterable<AgentEvent> {
   // 摘要器每产出一条，下一个请求的前缀就在中段变一次（2026-09-23
   // request1/request2 实测：113 条只命中前 18 条）
   yield* unloadIfNeeded(ctx)
+  if (ctx.signal.aborted) return
 
   offerAsyncCue(ctx)
   const acc = yield* streamWithOverflowRecovery(ctx)
@@ -886,8 +904,12 @@ async function* streamWithOverflowRecovery(
         ttftMs: (firstAt ?? startedAt) - startedAt,
         totalMs: ctx.deps.now() - startedAt,
       }
-      // 0 = 渠道没报 usage（网关常见），当没拿到——按 0 缩放会把面板清空
-      real = totalInputTokens(acc.usage) || null
+      // 0 = 渠道没报 usage（网关常见），当没拿到——按 0 缩放会把面板清空。
+      // 服务端多轮（serverRounds）的 usage 是各轮累加的计费量，不是这次请求的
+      // 上下文大小：写进 regions 会让面板按 real/est 整体放大、tokenRatio 被
+      // 夹到 2 把保底区减半（2026-12-15 实测 4 轮报 535k、估算 125k）。
+      // 与 lastUsage / usage_baseline 同口径：当没拿到，real=null
+      real = acc.usage.serverRounds ? null : totalInputTokens(acc.usage) || null
       return acc
     } catch (error) {
       if (error instanceof RepetitionDetectedError) {
@@ -916,7 +938,10 @@ async function prepareRequest(
 ): Promise<PreparedRequest> {
   // 图片缩放只在发出的一份上做（web-tools §2）：库和内存里始终原图，
   // 每轮从库重新组装、重新压，天然幂等——变换发生在出口，源头不动。
-  const baseMessages = await resizeImageParts(assembleForRequest(ctx))
+  const baseMessages = await resizeImageParts(
+    assembleForRequest(ctx),
+    join(ctx.deps.memoryRoot ?? ctx.deps.root, MEMORY_RELATIVE, 'image-cache'),
+  )
   const messages = repetitionPrompt
     ? [...baseMessages, { role: 'user' as const, parts: userParts(repetitionPrompt) }]
     : baseMessages
@@ -931,8 +956,7 @@ async function prepareRequest(
     : live.length
   const floorSet = new Set(live.slice(floorStart).map((entry) => entry.message))
   const sizes = regionSizes(request, floorSet)
-  ctx.lastEstimate =
-    sizes.overhead + sizes.cold + sizes.warm + sizes.hot + sizes.stub + sizes.floor + sizes.live
+  ctx.lastEstimate = regionsEstimate(sizes)
   return { request, guardRequest, sizes, budget }
 }
 
@@ -1118,7 +1142,8 @@ function assembleHistory(ctx: LoopContext): Message[] {
   if (!memory) return stripImagesWhenUnsupported(ctx.messages, ctx.deps.caps, ctx.relayCache)
 
   // false = 精简上下文（2026-11-03 拍板，summary-on-demand.md 的升级）：
-  // 摘要、存根都不进装配，只保常驻区 + floor + live——卸载照旧写库
+  // 摘要、存根都不进装配，只保常驻区（system 里的动态索引段同时省略，
+  // 见 session.ts leanMode）+ floor + live——卸载照旧写库
   // （存根、摘要器、recall 候选面、回放一根毫毛不动），压缩=硬切。
   // 走 summaries.length === 0 的既有分支——它同样过 assembleContext（cue
   // 贴装在那里），planContext 恒等映射后上下文就是纯 live 消息
@@ -1141,7 +1166,7 @@ function assembleHistory(ctx: LoopContext): Message[] {
     const all = memory.withTurns(ctx.messages)
     // 身份判据优先（2026-11-03 第三次修正）：卸载只裁 tool I/O，对话文字
     // 原样穿过——「已卸载 step 的对话」没有存根标记，靠文本形态永远认不出。
-    // unloadedSteps（官方口径，存根段水位同款）按 stepId 判；isStubMessage
+    // unloadedSteps（官方口径，store.ts unloadedSteps 同款）按 stepId 判；isStubMessage
     // 兜底（存根行、跨缝继承段）
     const unloaded = memory.unloadedSteps?.() ?? new Set<number>()
     // 存根判定用 isStubMessage（与 regions 记账同一口径）：通知在
@@ -1151,7 +1176,14 @@ function assembleHistory(ctx: LoopContext): Message[] {
     const live = lean
       ? all.filter(({ message, stepId }) => !unloaded.has(stepId) && !isStubMessage(message))
       : all
-    const assembled = assembleContext(live, [], new Map(), memory.cues(), memory.asyncCues?.())
+    const assembled = assembleContext(
+      live,
+      [],
+      new Map(),
+      memory.cues(),
+      memory.asyncCues?.(),
+      memory.handoff?.() ?? null,
+    )
     // 硬切提示（2026-11-03 拍板）：切过就在窗口顶部垫一行，让模型知道自己
     // 的历史被切过、够不着的部分怎么捞。装配级消息不进库；N = 被滤掉的
     // 存根行数，库里不动它就不动——不是滑动值
@@ -1162,14 +1194,17 @@ function assembleHistory(ctx: LoopContext): Message[] {
   // 热区窗口只数**真正渲染出来**的 L0（emittedSummaries，见其注释）——
   // 全部在场行都数的话，被遮住的行的进出会推动看得见的降级点
   const emitted = emittedSummaries(memory.withTurns(ctx.messages), summaries)
-  // 热区那几条展开叶子正文，其余只给键（§4.4 的分辨率梯度）。**只读热区的
-  // 文件**——全读一遍是每轮请求都要付的 IO，而热区是十几个（`hotLeaves` 8，
-  // 加降级批次的摆动上限 17），索引区整体上百条
-  const hot = hotSummaryIds(emitted, {
-    hotLeaves: memory.hotLeaves,
-    batch: memory.demoteBatch,
-  })
-  const bodies = memory.leafBodies(emitted.filter((summary) => hot.has(summary.id)))
+  // 热区只展开最新几条叶子正文，其余只给键（§4.4 的分辨率梯度）。只读候选
+  // 的文件：先取最新 hotLeaves 条，再按 hotTokens 收缩，返回的 bodies 只含
+  // 真正留在热区的行。
+  // 这里刻意不除每请求的 tokenRatio：assembleHistory 每发都跑，hotTokens 随
+  // ratio 抖动会在非压缩点改变热区条数、触发 PrefixBrokenError（前缀不变式）；
+  // ratio 校准只在后台 mergeWhileDue 选保护区时做。
+  const { bodies } = selectHotWithBodies(
+    emitted,
+    { hotLeaves: memory.hotLeaves, hotTokens: memory.hotTokens },
+    memory.leafBodies,
+  )
   return stripImagesWhenUnsupported(
     assembleContext(
       memory.withTurns(ctx.messages),
@@ -1177,6 +1212,7 @@ function assembleHistory(ctx: LoopContext): Message[] {
       bodies,
       memory.cues(),
       memory.asyncCues?.(),
+      memory.handoff?.() ?? null,
     ),
     ctx.deps.caps,
     ctx.relayCache,
@@ -1184,7 +1220,7 @@ function assembleHistory(ctx: LoopContext): Message[] {
 }
 
 /**
- * 选择器注入的锚点：末条（工具结果）所在 step 的第几条之后。条数按 live
+ * 轮内注入（touch）的锚点：末条（工具结果）所在 step 的第几条之后。条数按 live
  * 里同 stepId 的消息数——与 planContext 的 step 块同口径，渲染时 block.slice
  * 切的就是这个位置
  */
@@ -1246,7 +1282,20 @@ async function* unloadIfNeeded(
   const stale = isCacheStale(memory)
   const over = currentUsage(ctx) > inputBudget(ctx)
   if (!force && !manual && !mergePending && !firstPull && !stale && !over) return
+  // 超预算自动压缩且缓存仍热时，先于任何前缀改写（applyPendingMerges/卸载）借热缓存
+  // 让主模型写一份工作交接（参考 DSH KV 复用思路）。stale 缓存已死不花全价；
+  // force 超限自救来不及；manual 不拖慢用户手动操作
+  let handoffAttempted = false
+  let handoffText: string | null = null
+  if (over && !stale && !force && !manual && memory.saveHandoff) {
+    const result = await tryPreCompactHandoff(ctx)
+    if (ctx.signal.aborted) return
+    handoffAttempted = result.attempted
+    handoffText = result.text
+  }
   ctx.deps.prefixGuard?.allowRewrite()
+  // 隔夜/超 TTL 视为上一工作段结束，清掉旧交接防误导新话题
+  if (stale) memory.clearHandoff?.()
   if (pullPending) memory.pullSegments?.()
 
   // 触发了：**先应用待生效的合并，再看还要卸多少**（§9.1「生效必须先于
@@ -1260,6 +1309,8 @@ async function* unloadIfNeeded(
       stale,
       over,
       mergePending: mergePending || pullPending,
+      handoffAttempted,
+      handoffText,
     })
   } finally {
     // 摘要进场（compaction-v2 §0.4 位置制：存根区天花板之外的段）。
@@ -1268,12 +1319,76 @@ async function* unloadIfNeeded(
     // （段在哪比段头什么时候卸的重要），单独入口删掉
     activateByZone(ctx)
   }
+  // 手动压缩闭环：用户在空闲时显式点压缩，若刚才拉段或激活带来了可合并组，
+  // 当场跑完合并并立刻生效，再重算一次 estimated 给面板展示最终瘦身结果。
+  // 无条件走一次 applyPendingMerges（内部有 O(1) 指纹无活预检），避免
+  // reloadSystem 让出事件循环期间后台合并落库被漏掉
+  if (manual && ctx.deps.mergeAfterCompact) {
+    await ctx.deps.mergeAfterCompact()
+    if (yield* applyPendingMerges(ctx)) {
+      const lastAt = memory.lastResponseAt()
+      yield {
+        type: 'unloaded',
+        count: 0,
+        estimated: estimateAll(assembleForRequest(ctx)),
+        reason: 'manual',
+        sinceMs: lastAt === null ? null : memory.now() - lastAt,
+      }
+    }
+  }
+}
+
+/**
+ * 超预算动刀卸载前，借当前热缓存让主模型写一份工作交接。
+ *
+ * 先预判保底区外是否有可卸 step 且末尾可安全追加 user 指令：没有可卸内容时不白发请求。
+ * 请求前缀复刻 `assembleForRequest` + `resizeImageParts`，与上一发主请求逐字节一致，
+ * 不经过 prefixGuard，也不污染 ctx.messages / usage 基线。
+ */
+async function tryPreCompactHandoff(
+  ctx: LoopContext,
+): Promise<{ attempted: boolean; text: string | null }> {
+  const memory = ctx.deps.memory
+  if (!memory) return { attempted: false, text: null }
+  // 尚无响应记录 = 没有热缓存可吃；极小预算 = 装不下交接单反易撑爆窗口
+  if (memory.lastResponseAt() === null) return { attempted: false, text: null }
+  const budget = inputBudget(ctx)
+  if (budget < HANDOFF_MIN_BUDGET_TOKENS) return { attempted: false, text: null }
+  const live = memory.withTurns(ctx.messages)
+  const floorStart = floorStartIndex(live, floorLimit(memory, budget))
+  if (pickOutsideFloor(live, floorStart).length === 0) return { attempted: false, text: null }
+  const baseMessages = await resizeImageParts(
+    assembleForRequest(ctx),
+    join(ctx.deps.memoryRoot ?? ctx.deps.root, MEMORY_RELATIVE, 'image-cache'),
+  )
+  if (!canAppendUser(baseMessages)) return { attempted: false, text: null }
+  const request: Request = {
+    ...ctx.deps.request,
+    messages: [...baseMessages, { role: 'user', parts: userParts(HANDOFF_PROMPT) }],
+  }
+  const text = await generateHandoff({
+    stream: ctx.deps.stream,
+    request,
+    signal: ctx.signal,
+    now: ctx.deps.now,
+    folder: ctx.deps.root,
+    owner: ctx.deps.owner,
+  })
+  return { attempted: true, text }
 }
 
 /** 卸载本体：压缩点已确认（unloadIfNeeded），合并已应用 */
 async function* unloadOldest(
   ctx: LoopContext,
-  t: { force: boolean; manual: boolean; stale: boolean; over: boolean; mergePending: boolean },
+  t: {
+    force: boolean
+    manual: boolean
+    stale: boolean
+    over: boolean
+    mergePending: boolean
+    handoffAttempted: boolean
+    handoffText: string | null
+  },
 ): AsyncIterable<AgentEvent> {
   const memory = ctx.deps.memory
   if (!memory) return
@@ -1414,9 +1529,6 @@ async function* unloadOldest(
       const stub = unloadMessage(message, {
         threshold: memory.clipThresholdChars,
         keepHeadChars: memory.keepHeadChars,
-        outputHeadChars: memory.outputHeadChars,
-        outputTailChars: memory.outputTailChars,
-        archive: ref.archivePath,
         dropReasoning: index < roundStart,
       })
       ctx.messages[index] = stub
@@ -1426,10 +1538,18 @@ async function* unloadOldest(
   }
   memory.markStubs(stubs)
   // 摘要不在这里激活：卸载只管把原文降级成存根，进场由位置制判定
-  // （activateByZone → activateBeyondStubZone，finally 里）——摘要在手
-  // 也可以先不用，存根区里先驻留。markCold 照旧：判冷是摘要顶替的资格
+  // （activateByZone → activateBeyondFloor，finally 里）——摘要在手
+  // 也可以先不用，未就绪的段先暂留存根。markCold 照旧：判冷是摘要顶替的资格
   logRun({ ev: 'unload_step', folder: ctx.deps.root, step: 'normalize', reason, unloaded })
   normalize(ctx)
+  if (t.handoffAttempted && cold.length > 0) {
+    // 锚定在本次被卸载的最后一个 step 之后，紧贴保底区原文之前；失败则清掉过时旧交接
+    if (t.handoffText !== null) {
+      memory.saveHandoff?.({ afterStepId: Math.max(...cold), text: t.handoffText })
+    } else {
+      memory.clearHandoff?.()
+    }
+  }
   // count 是**真的改写了几条**，不是打算卸几条。store 少还一个 ref（下标越界、
   // 行已经是 unloaded）时两者会不一样，报"打算卸的"会让上层以为卸成功了——
   // 超限自救就是靠这个数判断"还有没有东西可卸"，报虚数会让它一直重发
@@ -1445,6 +1565,13 @@ async function* unloadOldest(
     reason,
     sinceMs: lastAt === null ? null : memory.now() - lastAt,
   }
+}
+
+/** 在场行数：有 inContextSummaries 时只读在场行，测试替身回落全量 */
+function inContextCount(memory: MemoryDeps): number {
+  return memory.inContextSummaries
+    ? memory.inContextSummaries().length
+    : memory.summaries().filter((s) => s.inContext).length
 }
 
 /**
@@ -1466,16 +1593,16 @@ async function* unloadOldest(
  * （碰头即上岗允许段半卸被顶替），那在 L0 上岗时就已经决定了，整删不新增
  * 伤害。turn 就是 §9.5 的原子边界，也不会拆散 tool 配对。
  */
-function* applyPendingMerges(ctx: LoopContext): IterableIterator<AgentEvent> {
+function* applyPendingMerges(ctx: LoopContext): Generator<AgentEvent, boolean> {
   const memory = ctx.deps.memory
-  if (!memory) return
+  if (!memory) return false
 
   // 压缩路径检查点（同上）——apply 在 unload_trigger 日志之前跑，是路径第一步
   logRun({ ev: 'unload_step', folder: ctx.deps.root, step: 'apply_merges' })
   const dropped = memory.applyMerges()
   // 生效了几条要记下来（2026-09-28 补）：原来只记「跑过」，那天 stale 压缩
   // 生效 0 条、合并在它之后才开跑——光看日志以为「压缩了却没降」
-  const inContext = (): number => memory.summaries().filter((s) => s.inContext).length
+  const inContext = (): number => inContextCount(memory)
   logRun({
     ev: 'unload_step',
     folder: ctx.deps.root,
@@ -1483,7 +1610,7 @@ function* applyPendingMerges(ctx: LoopContext): IterableIterator<AgentEvent> {
     droppedSteps: dropped.size,
     summariesInContext: inContext(),
   })
-  if (dropped.size === 0) return
+  if (dropped.size === 0) return false
 
   // 归属要在删之前取（withTurns 靠下标对齐，删了再取就错位了）。
   // 钥匙是 stepId：合并收编的单位是 step（applyMerges 返回 step 集合），
@@ -1498,6 +1625,7 @@ function* applyPendingMerges(ctx: LoopContext): IterableIterator<AgentEvent> {
   // **必须通知 store**：ctx.messages 从中段缩了，归属数组不同步缩的话
   // 下一次 save 按下标对齐全体错位（step-summary-rework §4.4）
   memory.pruneMessages(pruned)
+  return true
 }
 
 /**
@@ -1562,10 +1690,7 @@ function pickOutsideFloor(live: LiveMessage[], floorStart: number): number[] {
 function savingOf(
   live: LiveMessage[],
   index: number,
-  opts: Pick<
-    MemoryDeps,
-    'keepHeadChars' | 'outputHeadChars' | 'outputTailChars' | 'clipThresholdChars'
-  >,
+  opts: Pick<MemoryDeps, 'keepHeadChars' | 'clipThresholdChars'>,
   dropReasoning: boolean,
 ): number {
   const message = live[index]?.message
@@ -1573,9 +1698,6 @@ function savingOf(
   const after = unloadMessage(message, {
     threshold: opts.clipThresholdChars,
     keepHeadChars: opts.keepHeadChars,
-    outputHeadChars: opts.outputHeadChars,
-    outputTailChars: opts.outputTailChars,
-    archive: PATH_PLACEHOLDER,
     dropReasoning,
   })
   return estimateMessageTokens(message.parts) - estimateMessageTokens(after.parts)
@@ -1599,12 +1721,6 @@ function groupByStep(live: LiveMessage[]): number[][] {
 }
 
 /**
- * 试算用的假路径。真实路径要等 `store.unload()` 才知道，但长度相近——
- * 试算只影响挑几条，差一两个 token 不影响正确性
- */
-const PATH_PLACEHOLDER = '.simple-code/memory/turns/000/turn-000000.jsonl' // 带桶层，和真实路径等长
-
-/**
  * 保底区从哪一条开始。它和它之后的消息一律不碰，**哪怕这样降不到 target**。
  *
  * 保底区存在的理由（design.md 没写，本项目自行推断）：全卸光的话
@@ -1626,25 +1742,23 @@ const PATH_PLACEHOLDER = '.simple-code/memory/turns/000/turn-000000.jsonl' // �
  * 整个预算还大，保底区吞掉全部历史——一条都卸不动（`summary-e2e`/`merge-e2e`
  * 窗口 3,000 当场全红过）。比例同时作上限，小窗口自然按比例缩
  */
-/** 摘要进场的压缩点包装：画好保底线，其余判定见 activateBeyondStubZone */
+/** 摘要进场的压缩点包装：画好保底线，其余判定见 activateBeyondFloor */
 function activateByZone(ctx: LoopContext): void {
   const memory = ctx.deps.memory
   if (!memory) return
   const live = memory.withTurns(ctx.messages)
-  const before = memory.summaries().filter((s) => s.inContext).length
-  activateBeyondStubZone({
+  const before = inContextCount(memory)
+  activateBeyondFloor({
     live,
-    // 与卸载同一把尺子：进场判定画的存根区必须和卸载保住的保底区同一条
+    // 与卸载同一把尺子：进场判定的界必须和卸载保住的保底区同一条
     // floorStart——两边各算各的话，刚卸完的段可能被判进不了场
     floorStart: floorStartIndex(live, floorLimit(memory, inputBudget(ctx))),
-    stubSteps: memory.stubSteps,
-    stubTokens: memory.stubTokens / (memory.tokenRatio?.() ?? 1),
-    summaries: () => memory.summaries(),
+    summaries: () => memory.summariesLite?.() ?? memory.summaries(),
     activateSummary: (stepId) => memory.activateSummary(stepId),
     kick: () => ctx.deps.kickSummary?.(),
   })
   // 进场条数（2026-09-28 补）：孤儿段一次进 48 条这种事原来日志里看不见
-  const after = memory.summaries().filter((s) => s.inContext).length
+  const after = inContextCount(memory)
   logRun({
     ev: 'unload_step',
     folder: ctx.deps.root,

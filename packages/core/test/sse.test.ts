@@ -104,11 +104,21 @@ describe('parseSSE 对真实录制的 fixture', () => {
     expect(msgs.at(-1)?.event).toBe('response.completed')
     for (const m of msgs) expect(() => JSON.parse(m.data)).not.toThrow()
   })
+
+  it('gemini：data 行为 JSON 分片、没有 [DONE] 哨兵', async () => {
+    const bytes = await fixture('gemini.tool-call.sse')
+    expect(bytes.toString('utf8')).not.toContain('data: [DONE]')
+    const msgs = await collect(bytes, 1 << 20)
+    expect(msgs.every((m) => m.event === '')).toBe(true)
+    expect(msgs.some((m) => m.done === true)).toBe(false)
+    for (const m of msgs) expect(() => JSON.parse(m.data)).not.toThrow()
+  })
 })
 
 describe('parseSSE 的 chunk 边界', () => {
   const names = [
     'anthropic-messages.tool-call.sse',
+    'gemini.tool-call.sse',
     'openai-chat.tool-call.sse',
     'openai-responses.tool-call.sse',
   ]

@@ -1,4 +1,5 @@
 import type { Message } from '../llm/types.ts'
+import { type Handoff, renderHandoff } from './handoff.ts'
 import { estimateTokens } from './tokens.ts'
 
 /**
@@ -59,7 +60,36 @@ export type Summary = {
    * 模型会接着别人的上下文作答（2026-11-19 任务互串真机）
    */
   source?: string | null
+  /**
+   * 碎片兜底「停车」（2026-12-15）：这一行不再进当前任务视图的索引区。
+   *
+   * 独立于 status（仍是 ready）和 inContext：写在库里、仍覆盖它罩的 step，
+   * 任务关闭时 copySegmentRoots 还能按段根合回主干；只是 indexMembers 不再
+   * 算它、activateSummary 不再激活它。真正把 in_context 翻 0 仍在压缩点的
+   * applyMerges（前缀不变式），parked 只表示「已申请停车」。
+   */
+  parked?: boolean
 }
+
+/**
+ * 摘要行的轻量列：选组、尺寸判定、指纹只需要这些字段。
+ *
+ * text/head/archive_path/name/source 是文本负载，可见行上万时整表读它们
+ * 要 50–440ms（2026-12-16 实测）；这些逻辑只读 id/level/covers/状态/owner，
+ * 按 id 取全文只留给真正选中要渲染或合并的少量成员。
+ */
+export type SummaryLite = Pick<
+  Summary,
+  | 'id'
+  | 'level'
+  | 'coversFrom'
+  | 'coversTo'
+  | 'status'
+  | 'inContext'
+  | 'supersededBy'
+  | 'owner'
+  | 'parked'
+>
 
 /**
  * `none` 不落库——没有行就是 none。落库的三态是下面这些。
@@ -72,8 +102,9 @@ export type SummaryStatus = 'pending' | 'generating' | 'ready'
 export type LiveMessage = { message: Message; turnId: number; stepId: number }
 
 /**
- * recall 选择器的轮内注入（session/selector.ts）：渲染在所属 step 的第
- * `after` 条消息之后，另起一条 user 消息。按 stepId 索引
+ * 轮内注入（async_cues 表）：渲染在所属 step 的第 `after` 条消息之后，
+ * 另起一条 user 消息。按 stepId 索引。现行来源是动作联想（touch-cue.ts），
+ * 选择器时代的历史行照常渲染（2026-12-08 recall 瘦身）
  */
 export type AsyncCue = { after: number; lines: readonly string[] }
 
@@ -137,8 +168,8 @@ function planContext(live: LiveMessage[], summaries: Summary[]): PlanEntry[] {
  * 在场但被别的行遮住（同段早位的行先被 `findCovering` 选中）的行不渲染，
  * 却也计入窗口的话，「看不见的状态变化」就能推动「看得见的渲染」——
  * 2026-09-23 真机：开库修复 `repairAppliedChains` 在会话重建时把几条被遮住
- * 的在场行翻成离场，消息一条没变（241→241），在场数却跨过了 `demoteBatch`
- * 的降级线，热区边界跳了一整批，第 23 条摘要从键变正文，前缀守卫拦下
+ * 的在场行翻成离场，消息一条没变（241→241），在场数却被多算了一条，
+ * 推动热区边界、让第 23 条摘要从键变正文，前缀守卫拦下
  */
 export function emittedSummaries(live: LiveMessage[], summaries: Summary[]): Summary[] {
   const out: Summary[] = []
@@ -155,54 +186,97 @@ export function assembleContext(
    *  （relay 同款：库里消息不动，装配期纯函数贴装——重装配字节一致，
    *  prefix-guard 不拦）。turn 卸载后 live 块不再出现，cue 随之自然消失 */
   cues: ReadonlyMap<number, readonly string[]> = new Map(),
-  /** 选择器的轮内注入，stepId → 锚点。同 cues：落库冻结、装配贴装 */
+  /** 轮内注入，stepId → 锚点（async_cues：touch 现行 + 选择器历史行）。同 cues：落库冻结、装配贴装 */
   asyncCues: ReadonlyMap<number, AsyncCue> = new Map(),
+  /** 超预算预压缩交接：锚定在被卸载末 step 之后、保底区之前。重启恢复按 afterStepId 字节级一致 */
+  handoff: Handoff | null = null,
 ): Message[] {
   const cuedTurns = new Set<number>()
-  return planContext(live, summaries).flatMap((entry) => {
-    if (entry.summary) return [toMessage(entry.summary, bodies.get(entry.summary.id))]
-    const block = (entry.live ?? []).map(({ message, turnId }) => {
-      const lines = cues.get(turnId)
-      // 一个 turn 只贴一次（插话轮可能有第二条 user 行）；不复制消息对象
-      if (message.role !== 'user' || !lines || lines.length === 0 || cuedTurns.has(turnId))
-        return message
-      cuedTurns.add(turnId)
-      return {
-        ...message,
-        parts: [...message.parts, { type: 'text', text: lines.join('\n') }],
-      } satisfies Message
-    })
-    // live 块恰是一个 step（planContext 按 step 分组）。块短于锚点 = 锚定的
-    // 消息不在了（不该发生：step 只追加、卸载整步走），不渲染
-    const asyncCue = asyncCues.get(entry.live?.[0]?.stepId ?? -1)
-    if (!asyncCue || asyncCue.lines.length === 0 || block.length < asyncCue.after) return block
-    const injected: Message = {
-      role: 'user',
-      parts: [{ type: 'text', text: asyncCue.lines.join('\n') }],
+  const out: Message[] = []
+  let emittedHandoff = false
+  for (const entry of planContext(live, summaries)) {
+    const entryStart = entry.summary ? entry.summary.coversFrom : entry.live?.[0]?.stepId
+    if (
+      handoff &&
+      !emittedHandoff &&
+      entryStart !== undefined &&
+      entryStart > handoff.afterStepId
+    ) {
+      out.push(handoffMessage(handoff.text))
+      emittedHandoff = true
     }
-    return [...block.slice(0, asyncCue.after), injected, ...block.slice(asyncCue.after)]
+    if (entry.summary) {
+      out.push(toMessage(entry.summary, bodies.get(entry.summary.id)))
+      continue
+    }
+    out.push(...renderLiveEntry(entry.live ?? [], cues, asyncCues, cuedTurns))
+  }
+  if (handoff && !emittedHandoff && canAppendHandoff(out)) {
+    out.push(handoffMessage(handoff.text))
+  }
+  return out
+}
+
+const handoffMessage = (text: string): Message => ({
+  role: 'user',
+  parts: [{ type: 'text', text: renderHandoff(text) }],
+})
+
+function canAppendHandoff(messages: readonly Message[]): boolean {
+  const last = messages.at(-1)
+  return (
+    last === undefined ||
+    last.role !== 'assistant' ||
+    !last.parts.some((p) => p.type === 'tool_call')
+  )
+}
+
+function renderLiveEntry(
+  live: LiveMessage[],
+  cues: ReadonlyMap<number, readonly string[]>,
+  asyncCues: ReadonlyMap<number, AsyncCue>,
+  cuedTurns: Set<number>,
+): Message[] {
+  const block = live.map(({ message, turnId }) => {
+    const lines = cues.get(turnId)
+    // 一个 turn 只贴一次（插话轮可能有第二条 user 行）；不复制消息对象
+    if (message.role !== 'user' || !lines || lines.length === 0 || cuedTurns.has(turnId))
+      return message
+    cuedTurns.add(turnId)
+    return {
+      ...message,
+      parts: [...message.parts, { type: 'text', text: lines.join('\n') }],
+    } satisfies Message
   })
+  // live 块恰是一个 step（planContext 按 step 分组）。块短于锚点 = 锚定的
+  // 消息不在了（不该发生：step 只追加、卸载整步走），不渲染
+  const asyncCue = asyncCues.get(live[0]?.stepId ?? -1)
+  if (!asyncCue || asyncCue.lines.length === 0 || block.length < asyncCue.after) return block
+  const injected: Message = {
+    role: 'user',
+    parts: [{ type: 'text', text: asyncCue.lines.join('\n') }],
+  }
+  return [...block.slice(0, asyncCue.after), injected, ...block.slice(asyncCue.after)]
 }
 
 /**
  * 哪些摘要留在**热区**（展开叶子正文），其余只给键（提案 §4.4 的分辨率梯度）。
  *
- * ## 为什么是「攒满一批才降」而不是「只留最新的 N 条」
+ * 2026-12-15 起固定为最新 `hotLeaves` 条（默认 4）：摘要只在压缩点进场，缓存
+ * 命中真正受益的只是 TTL 内的压缩点（实测约 26%），不值得为了成批降级让
+ * 热区在 8～17 条摆动、白占 3% 预算。超过 `hotTokens` 时从最老的开始退出
+ * 热区（逐步缩成 3、2 条…），保证热区正文不挤占冷区合并空间。
  *
- * ③ 索引按时间排序，而降级动的是**最前面**那几条——它后面的 KV 缓存全部失效
- * （§4.7 硬约束一）。每轮降一个的话 ③ 每轮都变，缓存永远只命中到 ②；攒满
- * `batch` 降一批，`batch` 轮里有 `batch - 1` 轮是纯追加。
- *
- * 所以热区条数在 `hotLeaves` 和 `hotLeaves + batch - 1` 之间来回，不是恒等于
- * `hotLeaves`。**这是设计，不是没写完**：恒等于 `hotLeaves` 正是那个每轮
- * 破缓存的实现。
- *
- * 纯计算、不存状态：降级点只由「现在有几条」决定，重启后算出来一样。存一个
- * 「已降到哪」的游标也能做，但那是第二份真相，跟 §1.5 的下标漂移同一类坑。
+ * 纯计算、不存状态：选谁只由当前在场 L0 及其正文大小决定，重启后一样。
  */
 export function hotSummaryIds(
   summaries: Summary[],
-  opts: { hotLeaves: number; batch: number },
+  opts: {
+    hotLeaves: number
+    hotTokens?: number | undefined
+    /** 测试/合并侧可注入正文大小的算法；缺省按键级 renderSummary 估算 */
+    tokenOf?: ((summary: Summary) => number) | undefined
+  },
 ): Set<number> {
   // 只有 L0 谈得上热：上层摘要是「一行路由」，它的成员早就降到键以下了。
   // **自己排序**，不指望调用方——「热区是最新那几条」全靠这个顺序，
@@ -210,9 +284,21 @@ export function hotSummaryIds(
   const active = summaries
     .filter((s) => s.inContext && s.level === 0)
     .sort((a, b) => a.coversFrom - b.coversFrom)
-  const demoted =
-    Math.max(0, Math.floor((active.length - opts.hotLeaves) / opts.batch)) * opts.batch
-  return new Set(active.slice(demoted).map((s) => s.id))
+  const newest = active.slice(Math.max(0, active.length - Math.max(0, opts.hotLeaves)))
+  const tokenOf =
+    opts.tokenOf ?? ((s: Summary) => estimateTokens({ type: 'text', text: renderSummary(s) }))
+  const out = new Set<number>()
+  let used = 0
+  for (let i = newest.length - 1; i >= 0; i--) {
+    const summary = newest[i]!
+    if (opts.hotTokens !== undefined) {
+      const tokens = tokenOf(summary)
+      if (used + tokens > opts.hotTokens) break
+      used += tokens
+    }
+    out.add(summary.id)
+  }
+  return out
 }
 
 /** step id 升序。live 里已有的，加上摘要覆盖到但一条 live 都不剩的 */
@@ -344,7 +430,7 @@ export function renderSummary(summary: Summary, body?: string): string {
  * 折在渲染侧不在 `recordMerge` 侧：库里留全量路径（将来要做检索还得用它），
  * 而且**存量节点一并治住**——已经落库的那几条改不了了。
  */
-function foldPaths(raw: string): string {
+export function foldPaths(raw: string): string {
   const paths = raw.split('\n')
   const last = paths[paths.length - 1]
   if (paths.length <= 1 || last === undefined) return raw

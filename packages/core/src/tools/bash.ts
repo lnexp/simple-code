@@ -70,6 +70,7 @@ const definitionOf = (config: BashConfig, env: NodeJS.ProcessEnv): ToolDefinitio
         // 工具能调但模型不知道它们存在（2026-11-05 用户实测炸出）
         '【续派】"$SIMPLE_CODE_TASK_SEND"（无参列出任务：名字、状态、最近一句；带任务名和文本 = 往该任务发消息，' +
         'running 时入队插话、停着时点起新 turn）——追加指令、补背景都走它。\n' +
+        '"$SIMPLE_CODE_TASK_SEND" --close <任务名> 关掉自己派出、整件事已做完不再续派的任务（只能关自己派的；关闭即合回历史，之后不能再续派）。\n' +
         '【闹钟】"$SIMPLE_CODE_WAKE" --after 30m / --at 08:00 / --until-ok "命令"（到点或条件满足时唤醒设闹钟的这个会话：' +
         '跑着=插话、停着=开新 turn；--note 留给自己的备忘；持久化在项目 .simple-code/wake.json，重载恢复、过点补投；' +
         '--list 只列本任务设的、--cancel <id> 取消本任务的；任务只能 awake 自己；周期靠醒来自己设下一个）\n'
@@ -93,9 +94,9 @@ const definitionOf = (config: BashConfig, env: NodeJS.ProcessEnv): ToolDefinitio
     '结论被推翻时不删，头里加 status: superseded 与 by: <接替的 note 名>，从此不进索引。\n' +
     '所有 note 操作可加 --type general|lesson|principle|goal|wiki；list/search 默认跨类型，write 默认 general。' +
     'lesson 正文五个 ## 节：症状、当时怎么误判的、根因、修法、怎么验证的；principle：判断、适用边界、依据（默认 candidate，核实认可后改 active）；' +
-    'goal：这件事是什么、目标、当前范围与边界、怎样算达到目标；头 current: true 指定当前目标，仅一个，状态 active/paused/completed/superseded。' +
-    '新文件在 notes/<type>/（general 在根）；旧目录原位兼容，不自动迁移。当前 goal 和入选原则完整常驻，其余 read 按需。\n' +
-    'wiki 是词条：一个机制一条（现在怎么工作、为什么这样、坑、没解决的），由反思任务维护，目录页 notes/wiki/index.md 整页常驻；' +
+    'goal：这件事是什么、目标、当前范围与边界、怎样算达到目标；goal 记跨请求推进的一条工作线，做哪条 read 哪条，状态 active/paused/completed/superseded。' +
+    '新文件在 notes/<type>/（general 在根）；旧目录原位兼容，不自动迁移。常驻的只是动态记忆索引（名字 — 一句话），正文 read 按需。\n' +
+    'wiki 是词条：一个机制一条（现在怎么工作、为什么这样、坑、没解决的），由反思任务维护，列在动态记忆索引的「wiki 目录」节；' +
     'read 词条时开头提示 verified 之后代码改没改过，note lint 检查目录、[[链接]]、别名。\n' +
     '【技能】（点名或不确定怎么做时查用）"$SIMPLE_CODE_SKILL" list | read <name> | search <关键词>。' +
     '改项目级 SKILL.md 走 "$SIMPLE_CODE_APPLY_PATCH"（免审批）；用户级在 ~/.simple-code，写走 bash 审批。',
@@ -357,7 +358,7 @@ function run(args: Args, config: BashConfig, ctx: ToolContext): Promise<ToolOutp
     try {
       child = spawnBash()
     } catch (err) {
-      // spawn 同步 throw（macOS 下偶发的 fd 失效，南夷非 7 天日志 70 次
+      // spawn 同步 throw（macOS 下偶发的 fd 失效，真机 7 天日志 70 次
       // spawn EBADF）：child.on('error') 接不到同步 throw，契约上「工具
       // 永不抛」（run.ts 工具调用只有 finally 没有 catch）——不接住就炸穿
       // 整轮 turn。瞬态故障，返回工具错误让模型自己重试（实测 51 秒后

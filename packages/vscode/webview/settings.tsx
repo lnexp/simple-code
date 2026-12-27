@@ -1,6 +1,6 @@
 import type { SettingsEdit, SettingsView } from '@simple-code/core'
 import { useEffect, useState } from 'react'
-import type { GatewayCheck } from '../src/protocol.ts'
+import type { GatewayChats, GatewayCheck } from '../src/protocol.ts'
 import { SettingsMain } from './settings-list.tsx'
 import { ModelForm } from './settings-model-form.tsx'
 import { ProviderForm } from './settings-provider-form.tsx'
@@ -33,6 +33,10 @@ type SettingsPageProps = {
   check: GatewayCheck | null
   checking: boolean
   onCheck: () => void
+  /** 个人助手分区（12-07）：群列表加载 */
+  chats: GatewayChats | null
+  chatsBusy: boolean
+  onChats: () => void
   /** 桌面机器人分区（2026-11-18）：null = 非 mac，不显示 */
   robot: RobotState
   onRobot: (on: boolean) => void
@@ -43,6 +47,7 @@ type SettingsPageProps = {
 export function SettingsPage(props: SettingsPageProps) {
   const { view, result, busy, onWrite, onOpenFile, push, onPush, onBack } = props
   const { larkCli, check, checking, onCheck } = props
+  const { chats, chatsBusy, onChats } = props
   const { robot, onRobot, onRobotInstall } = props
   const [nav, setNav] = useState<Nav>({ view: 'settings' })
   const [section, setSection] = useState<Section>('models')
@@ -72,6 +77,7 @@ export function SettingsPage(props: SettingsPageProps) {
       view={view}
       section={section}
       busy={busy}
+      result={result}
       serverError={serverError}
       onSection={setSection}
       onWrite={onWrite}
@@ -84,6 +90,9 @@ export function SettingsPage(props: SettingsPageProps) {
       check={check}
       checking={checking}
       onCheck={onCheck}
+      chats={chats}
+      chatsBusy={chatsBusy}
+      onChats={onChats}
       onNav={setNav}
       onBack={onBack}
       onOpenFile={onOpenFile}

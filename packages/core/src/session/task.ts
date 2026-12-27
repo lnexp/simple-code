@@ -16,9 +16,9 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Db, openDb, type SqlValue } from './db.ts'
-import { MIGRATIONS, SCHEMA } from './schema.sql.ts'
+import { applyMigrations, SCHEMA } from './schema.sql.ts'
 import { closeSegments, markPulled, registerLegacySegments, TRUNK } from './segments.ts'
-import { copyMarker, MEMORY_RELATIVE, type TaskScope } from './store.ts'
+import { copyMarker, handoffPath, MEMORY_RELATIVE, type TaskScope } from './store.ts'
 
 /** task.ts 的写库函数自己开裸连接——不走 openStore（那是会话的事）。
  * 连接要自带 schema：库通常已存在（对话先建），但「先派活后说话」的
@@ -26,13 +26,7 @@ import { copyMarker, MEMORY_RELATIVE, type TaskScope } from './store.ts'
 const openTaskDb = (root: string): Db => {
   const db = openDb(join(root, MEMORY_RELATIVE, 'state.db'))
   db.exec(SCHEMA)
-  for (const sql of MIGRATIONS) {
-    try {
-      db.run(sql)
-    } catch (error) {
-      if (!String(error).includes('duplicate column')) throw error
-    }
-  }
+  applyMigrations(db)
   // 老库先登记段（幂等）：开任务要在已有段之上开新段
   registerLegacySegments(db, root)
   return db
@@ -250,6 +244,7 @@ export function createTask(
                                superseded_by, head, archive_path, name, owner, source)
          SELECT level, covers_from, covers_to, text, 'ready', 1, NULL, head, archive_path, name, ?, source
          FROM summaries WHERE owner = ? AND in_context = 1 AND status = 'ready'
+           AND COALESCE(parked, 0) = 0
          ORDER BY covers_from, level`,
         m.owner,
         TRUNK,
@@ -275,7 +270,7 @@ export function createTask(
  *
  * 同时补 `steps.unloaded = 1`：任务自己的 step 在原文全卸后应立即标记。
  * `activateSummary` 要求段头 step 满足 `unloaded = 1` 才进场，否则摘要停在
- * `in_context=0`，主任务看不到这段经历（2026-10-22 反思任务 task-5s3lud 的 4 份摘要）。
+ * `in_context=0`，主任务看不到这段经历（2026-10-22 反思任务 task-demo2 的 4 份摘要）。
  * 开库时 `reconcileStepUnloaded` 会补，但主任务库一直开着就漏了。
  */
 export function flipTaskLive(root: string, owner: string): number {
@@ -392,5 +387,6 @@ export function finalizeTask(root: string, owner: string): FinalizeCounts {
     db.close()
   }
   rmSync(manifestPath(root, owner), { force: true })
+  rmSync(handoffPath(root, owner), { force: true })
   return counts
 }

@@ -88,21 +88,17 @@ it('relatedNotes：by: 接替链算边，read 侧附加格式与正文分隔', (
   expect(relatedNotes(r, 'new-way')).toContain('old-way')
 })
 
-it('goal 写入超预算当场提醒（2026-11-03：别等 session 建立时才截断）', () => {
+it('goal 写入不再有常驻预算提醒（2026-12-08 动态记忆索引：只列目录行）', () => {
   const r = root()
-  const small = writeTypedNote(
-    r,
-    { name: 'ok-goal', title: '合规目标', description: 'd', body: goalBody('短') },
-    'goal',
-  )
-  expect(small).not.toContain('⚠')
   const big = writeTypedNote(
     r,
     { name: 'big-goal', title: '膨胀目标', description: 'd', body: goalBody('长'.repeat(6000)) },
     'goal',
   )
   expect(big).toContain('已写入')
-  expect(big).toContain('超过 note 总预算默认 2100')
+  expect(big).not.toContain('2100')
+  expect(big).not.toContain('截断')
+  expect(big).toMatch(/已收录动态记忆索引「goal 目录」节（待整理）\/ 当前索引 .+ \/ 12k/m)
 })
 
 it('状态和时间收起沿用语义，原则不按年龄收起', () => {

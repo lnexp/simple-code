@@ -458,6 +458,27 @@ describe('轮询周期（poll）', () => {
     expect(statuses.every((s) => s === 'dispatched')).toBe(true)
   })
 
+  it('文件消息（msg_type: file）带 message_id 附注：要读文件按角色段说明下载', async () => {
+    const h = harness({
+      chats: [{ chat_id: 'oc_p2p_he', name: '张三', chat_mode: 'p2p', p2p_target_type: 'user' }],
+      messages: {
+        oc_p2p_he: [
+          msg({
+            message_id: 'om_file',
+            create_time: '2026-12-04 10:26',
+            msg_type: 'file',
+            content: '<file key="file_v3_q4x">产品需求.docx</file>',
+          }),
+        ],
+      },
+    })
+    await h.pipeline.poll()
+    expect(h.delivers.length).toBe(1)
+    expect(h.delivers[0]?.text).toContain('file_v3_q4x')
+    expect(h.delivers[0]?.text).toContain('om_file')
+    expect(h.delivers[0]?.text).toContain('（message_id om_file，要读文件按角色段说明下载）')
+  })
+
   it('时段外：只落台账（noted），不投递', async () => {
     const h = harness({
       chats: [{ chat_id: 'oc_p2p_he', name: '张三', chat_mode: 'p2p', p2p_target_type: 'user' }],
@@ -588,7 +609,7 @@ describe('实时群消息（bot 通道 @ 助手）', () => {
     await h.pipeline.onRealtime(feishuMsg('oc_group_proj', 'ou_zhang'))
     expect(h.delivers).toHaveLength(2)
     expect(h.delivers[1]?.text).toContain('报了个 500')
-    expect(h.delivers[1]?.text).toContain('我 10:26：我弄完了') // 本人条目随实时批带上
+    expect(h.delivers[1]?.text).toContain('| 我 | 12-04 10:26 | 我弄完了') // 本人条目随实时批带上
   })
 })
 
@@ -748,6 +769,19 @@ describe('scaffold（首启发现 folder 缺失）', () => {
     await h2.pipeline.poll()
     expect(readFileSync(join(h.folder, 'projects.md'), 'utf8')).toBe('# 我自己写的')
   })
+
+  it('PROJECTS_MD 活快照六栏 + README 人物档案说明（M3 §5.4，2026-12-12）', () => {
+    const h = harness({})
+    const projects = readFileSync(join(h.folder, 'projects.md'), 'utf8')
+    expect(projects).toContain('只保留**当前现状**')
+    expect(projects).toContain('流水账')
+    for (const key of ['做什么', '我的角色', '当前进展', '阻塞与待办', '核心对接人', '群/归属线索'])
+      expect(projects).toContain(key)
+    expect(projects).toContain('person-<名>')
+    const readme = readFileSync(join(h.folder, 'README.md'), 'utf8')
+    expect(readme).toContain('人物协作档案')
+    expect(readme).toContain('自动整理项目全景与人物档案')
+  })
 })
 
 /** @我 消息的实测形态（12-04 atme.json）：mentions 含 open_id；@所有人 = null */
@@ -816,8 +850,8 @@ describe('本人消息入账（12-04：看不到自己已回复，会把了结�
     await h.pipeline.poll()
     const text = h.delivers[0]?.text ?? ''
     expect(h.delivers).toHaveLength(1)
-    expect(text).toContain('私聊 赵六 赵六 11:41：帮我把这份清单')
-    expect(text).toContain('私聊 赵六 我 11:47：清单的分类规则没生效呀')
+    expect(text).toContain('- 私聊「赵六」 | 对方 | 12-04 11:41 | 帮我把这份清单')
+    expect(text).toContain('- 私聊「赵六」 | 我 | 12-04 11:47 | 清单的分类规则没生效呀')
     // 同批按 create_time 正序（赵六 → 我 → 赵六）
     expect(text.indexOf('11:41')).toBeLessThan(text.indexOf('11:47'))
     expect(text.indexOf('11:47')).toBeLessThan(text.indexOf('11:52'))
@@ -840,7 +874,7 @@ describe('本人消息入账（12-04：看不到自己已回复，会把了结�
     })
     await h.pipeline.poll()
     expect(h.delivers).toHaveLength(1)
-    expect(h.delivers[0]?.text).toContain('我 10:26：我弄完了') // 判断事情是否了结靠它
+    expect(h.delivers[0]?.text).toContain('| 我 | 12-04 10:26 | 我弄完了') // 判断事情是否了结靠它
     const row = JSON.parse(readFileSync(join(h.folder, 'inbox.jsonl'), 'utf8')) as {
       status: string
     }
@@ -1270,7 +1304,25 @@ describe('turn 文案的〔待回复〕约定（12-07 选择性推送）', () =>
     expect(kickoffTurn([entry])).toContain('〔待回复〕')
   })
   it('消息行照常输出（约定不挤掉原有内容）', () => {
-    expect(pollTurn([entry])).toContain('张三 10:29')
-    expect(kickoffTurn([entry])).toContain('张三 10:29')
+    expect(pollTurn([entry])).toContain('- 私聊「张三」 | 对方 | 12-04 10:29 | 什么时候上线')
+    expect(kickoffTurn([entry])).toContain('- 私聊「张三」 | 对方 | 12-04 10:29 | 什么时候上线')
+  })
+  it('消息行带分隔符与日期，私聊不重复名字、群聊显示群名', () => {
+    expect(pollTurn([{ ...entry, sender: '我', sender_id: 'ou_me' }])).toContain(
+      '- 私聊「张三」 | 我 | 12-04 10:29 | 什么时候上线',
+    )
+    expect(
+      pollTurn([
+        { ...entry, chat_type: 'group', chat_name: '示例项目验收群', sender: '李四' },
+      ]),
+    ).toContain('- 群「示例项目验收群」 | 李四 | 12-04 10:29 | 什么时候上线')
+  })
+  it('多行正文续行缩进，避免与消息行分隔符混淆', () => {
+    const text = pollTurn([{ ...entry, content: '第一行\n第二行\n- 第三行' }])
+    expect(text).toContain('- 私聊「张三」 | 对方 | 12-04 10:29 | 第一行\n  第二行\n  - 第三行')
+  })
+  it('超长正文截断时带省略标记', () => {
+    const text = pollTurn([{ ...entry, content: '字'.repeat(1501) }])
+    expect(text).toContain(`${'字'.repeat(1500)}…（已截断）`)
   })
 })

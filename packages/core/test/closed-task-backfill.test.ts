@@ -90,9 +90,9 @@ describe('关闭排空：末轮 aborted/error', () => {
     const { owner, tail } = await taskWithAbortedTail(dir)
     const m = { owner, forkTurn: 0, inheritCeil: 0 }
     const a = openStore(dir, { task: m })
-    expect(a.nextSegmentToSummarize(16_000, null)).toBeNull()
+    expect(a.nextSegmentToSummarize(16_000, null, 0)).toBeNull()
     a.seal()
-    expect(a.nextSegmentToSummarize(16_000, null)).toMatchObject({ from: tail[0], to: tail[1] })
+    expect(a.nextSegmentToSummarize(16_000, null, 0)).toMatchObject({ from: tail[0], to: tail[1] })
     a.close()
   })
 })

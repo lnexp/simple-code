@@ -1,0 +1,6 @@
+data: {"candidates": [{"content": {"role": "model","parts": [{"thoughtSignature": "sig-fixture-1","functionCall": {"name": "bash","args": {"command": "ls -la","desc": "列出当前目录文件"},"id": "call_17261966452840308721"}}]}}],"usageMetadata": {"promptTokenCount": 2667,"candidatesTokenCount": 28,"totalTokenCount": 2732,"cachedContentTokenCount": 590,"candidatesTokensDetails": [{"modality": "TEXT","tokenCount": 28}],"thoughtsTokenCount": 37},"modelVersion": "gemini-4-neon","responseId": "resp-fixture-1"}
+
+data: {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 2667,"candidatesTokenCount": 28,"totalTokenCount": 2732,"cachedContentTokenCount": 590,"candidatesTokensDetails": [{"modality": "TEXT","tokenCount": 28}],"thoughtsTokenCount": 37},"modelVersion": "gemini-4-neon","responseId": "resp-fixture-1"}
+
+data: {}
+

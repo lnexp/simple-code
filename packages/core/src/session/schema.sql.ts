@@ -84,18 +84,19 @@ CREATE TABLE IF NOT EXISTS summaries (
   -- task-v3：摘要归属。NULL=对话的（含任务关闭后还俗的）；'task-xxx'=任务
   -- 私有的。私有摘要只在 owner 自己的组装里可见/进场——in_context 和行
   -- 的 state 一样是「窗口账本」，账本记在归属上而不是行的比特上
-  owner         TEXT
+  owner         TEXT,
+  -- 碎片兜底停车（2026-12-15）：当前视图的索引区不再渲染/激活这一行。
+  -- 与 status/in_context 分开：行仍是 ready、仍盖 covers；任务关闭时照常
+  -- 作为段根合回主干（复制出来的行不带 parked）。真正把 in_context 翻 0
+  -- 在压缩点的 applyMerges 里做——停在空闲时只置这个标记，不改前缀
+  parked        INTEGER NOT NULL DEFAULT 0
 );
 
--- nextSegment（每步 kickSummary 都跑）要全部已覆盖区间，含已替代行，不能窄化：
--- 扫这个覆盖索引 9493 条约 2ms，扫表则每步 283ms（summaries 每行带 text，
--- 2 万行 43MB）。2026-11-28 CPU profile：nextSegment 每步 ~380ms 的大头
-CREATE INDEX IF NOT EXISTS summaries_covers ON summaries(owner, covers_from, covers_to);
-
--- inContextSummaries（每步拼上下文）：只要在场行，且 ORDER BY covers_from, level。
--- 部分索引只收 in_context=1（主任务 49 行），表全扫 2 万行变索引定位，排序由
--- 索引列序覆盖、省 TEMP B-TREE。2026-11-28 CPU profile：真机每步 360ms→1ms 级
-CREATE INDEX IF NOT EXISTS summaries_in_context ON summaries(owner, covers_from, level) WHERE in_context = 1;
+-- summaries 的三个性能索引（覆盖区间 / 在场行 / 指纹）引用 owner 与 parked
+-- 两列，它们都由 MIGRATIONS 的 ALTER 补——**不能放这里**：exec(SCHEMA) 先于
+-- migrate 跑，没开过库的老库上这两列还没有，CREATE INDEX 直接炸
+-- 「no such column: parked」（2026-12-21 某项目目录真机）。见 MIGRATIONS
+-- 末尾 parked 那条 ALTER 之后
 
 -- dropUnfinishedSummaries（每次开库都跑）：DELETE 过滤 pending/generating
 -- ——实际常态 0 行，纯空扫 2 万行 321ms。部分索引只收这两态的行（通常空），
@@ -129,7 +130,7 @@ CREATE TABLE IF NOT EXISTS search_fts_meta (
 -- （id=1），任务会话的 reloadSystem 在它自己的压缩点写快照——对主任务
 -- 不是压缩点。主任务会话实例重建（面板重开/settings 变更，合法）读到
 -- 被任务换过的快照 → system 在非压缩点变了 → PrefixBrokenError
--- （现场 prefix-breaks/2026-09-25T12-33-30-179Z.json：task-ws12fr 的
+-- （现场 prefix-breaks/2026-09-25T12-33-30-179Z.json：task-demo1 的
 -- stale 车 12:27:30 写快照，主任务 12:33:30 重建即炸）。前缀不变式按
 -- 会话域算，快照也必须按会话域分
 CREATE TABLE IF NOT EXISTS prompt_snapshot (
@@ -151,13 +152,13 @@ CREATE TABLE IF NOT EXISTS prefix_baseline (
   updated_at  TEXT NOT NULL
 );
 
--- recall 线索层（docs/proposals/recall.md §5）：每个 turn 的 cue 冻结快照
--- ——send 入口算一次，之后**永不变**。lines 是渲染好的成品行（JSON 数组），
--- names 是被撞候选的名字（短窗去重用，同一记忆连轮重撞 = 狼来了放大器）。
--- 渲染是装配期纯函数（relay 同款）：库里的消息行一个字节不动，assemble
--- 把 lines 贴在该 turn 的用户消息后面。turn 卸载（被摘要顶替）后 live 块
--- 不再出现，cue 随之自然消失，不删行也不用清——行很小，留着当影子模式
--- 的观察日志（mode=shadow 时只写不渲染）
+-- recall 线索层（docs/proposals/recall.md §5）：每个 turn 的 cue 冻结快照。
+-- 写入方是 TF-IDF 引擎（2026-10-14 退役），表只剩历史行、只在 mode=on 时
+-- 渲染（「shadow 只写不渲染」的观察档随引擎一起失效，shadow 现同 off）。
+-- lines 是渲染好的成品行（JSON 数组），names 是被撞候选的名字（短窗去重
+-- 用，同一记忆连轮重撞 = 狼来了放大器）。渲染是装配期纯函数（relay 同款）：
+-- 库里的消息行一个字节不动，assemble 把 lines 贴在该 turn 的用户消息后面。
+-- turn 卸载（被摘要顶替）后 live 块不再出现，cue 随之自然消失，不删行也不用清
 CREATE TABLE IF NOT EXISTS cues (
   owner      TEXT NOT NULL DEFAULT '',
   turn_id    INTEGER NOT NULL,
@@ -167,7 +168,7 @@ CREATE TABLE IF NOT EXISTS cues (
   PRIMARY KEY (owner, turn_id)
 );
 
--- recall 选择器的轮内注入（docs/proposals/recall-llm-selector.md §4）：
+-- 轮内注入（选择器时代的表，写入方 2026-12-08 撤；touch_cues 现行写入）：
 -- 一个 turn 至多一条，注入后**永不变**。锚点是 (step_id, after)——渲染在
 -- 该 step 第 after 条消息之后另起一条 user 消息（tool 消息在 openai-chat/
 -- Responses 只装 tool_result，塞文本会丢）。不锚「step 末尾」：续接轮的新
@@ -187,7 +188,7 @@ CREATE TABLE IF NOT EXISTS async_cues (
 -- 动作联想（touch-cue.ts）：命令碰到 description 点名的文件/程序就提一行。
 -- 一个 turn 可以有多条（每个工具步一条），所以不并进 async_cues（主键是
 -- turn，改主键要重建表，降级回老版本时它的 ON CONFLICT(turn) 会直接报错）。
--- 锚点与渲染同 async_cues；同一步两边都有时装配期拼成一条，选择器在前
+-- 锚点与渲染同 async_cues；同一步两边都有时装配期拼成一条，async_cues 在前
 CREATE TABLE IF NOT EXISTS touch_cues (
   owner      TEXT NOT NULL DEFAULT '',
   step_id    INTEGER NOT NULL,
@@ -363,4 +364,38 @@ export const MIGRATIONS = [
   // 读时按 model 过滤，对不上 = 没有基线。PR #4 原版建的表没有这列，所以走
   // ALTER；旧行 model 为 NULL，永远对不上，下一次响应就覆盖掉
   `ALTER TABLE usage_baseline ADD COLUMN model TEXT`,
+  // 碎片兜底停车（2026-12-15）：只影响当前视图的索引区，不删行、不改
+  // covers，任务关闭时照常合回主干
+  `ALTER TABLE summaries ADD COLUMN parked INTEGER NOT NULL DEFAULT 0`,
+  // summaries 的三个性能索引：依赖 owner（上面 task-v3 的 ALTER）与 parked，
+  // 必须排在两个 ALTER 之后、不能放 SCHEMA（原因见 SCHEMA 里那段注释）。
+  // nextSegment 每步要全部已覆盖区间、含已替代行，不能窄化——扫覆盖索引
+  // 9493 条约 2ms，扫表每步 283ms（2026-11-28 CPU profile）。inContextSummaries
+  // 只要在场行且 ORDER BY covers_from, level，部分索引省 TEMP B-TREE。
+  // sqlFingerprint / loadSummariesLite 只读数值列但表行带 text（2026-12-16
+  // 冷页 225ms、热页 7ms），覆盖索引让聚合只扫索引项（31k 行 3–4ms）
+  `CREATE INDEX IF NOT EXISTS summaries_covers ON summaries(owner, covers_from, covers_to)`,
+  `CREATE INDEX IF NOT EXISTS summaries_in_context ON summaries(owner, covers_from, level) WHERE in_context = 1`,
+  `CREATE INDEX IF NOT EXISTS summaries_fingerprint ON summaries(
+     owner, id, level, covers_from, covers_to, in_context, status, superseded_by, parked
+   )`,
+  // 每轮累计 token 用量（页脚显示 token 数与缓存命中率）：该轮所有
+  // step_finish 的 usage 相加，JSON（TurnUsage）。NULL = 老轮或没跑成请求
+  `ALTER TABLE turns ADD COLUMN usage TEXT`,
 ]
+
+/**
+ * 依次跑 MIGRATIONS。已存在的列会抛「duplicate column name」，吞掉——那是
+ * 幂等的正常路径。**只吞这一种错**：磁盘满、库损坏也会从这里抛出来，一并
+ * 吞掉的话现象是「库悄悄缺列」，等某次 SELECT 才炸，那时早已看不出是开库时
+ * 出的问题。
+ */
+export function applyMigrations(db: { run(sql: string): void }): void {
+  for (const sql of MIGRATIONS) {
+    try {
+      db.run(sql)
+    } catch (error) {
+      if (!String(error).includes('duplicate column')) throw error
+    }
+  }
+}

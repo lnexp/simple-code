@@ -35,8 +35,9 @@ export type HubCallbacks = {
 export type GatewayServer = {
   /** 定向送达：找到报过这个 folder 的窗口，等 ack（waitMs 内窗口没回 = null）。
    *  窗口不在线时挂起等待——连回来（hello/status）就送（§5.5 的 30 秒）。
-   *  make 收到分配的 ref，返回要发的整条消息（send/stop/allow/deny 四种） */
-  deliver: (folder: string, make: (ref: number) => object) => Promise<Ack | null>
+   *  make 收到分配的 ref，返回要发的整条消息（send/stop/allow/deny 等）。
+   *  waitMs 可按请求覆盖：cli-close 要排空摘要、欠账时可能超 30 秒（12-12） */
+  deliver: (folder: string, make: (ref: number) => object, waitMs?: number) => Promise<Ack | null>
   /** 所有报过 status 的窗口快照（/列表、确认行、默认目标用） */
   windows: () => Array<{ pid: number; status: GatewayStatus }>
   /** 当前连接数（含刚 hello 还没报 status 的）。空闲退出看它——windows()
@@ -55,7 +56,7 @@ export function createGatewayServer(deps: {
   /** 等待扫描间隔（测试调小） */
   tickMs?: number
 }): GatewayServer {
-  const waitMs = deps.waitMs ?? 30_000
+  const defaultWaitMs = deps.waitMs ?? 30_000
   const tickMs = deps.tickMs ?? 1000
   let hub: HubCallbacks | null = null
   let server: net.Server | null = null
@@ -128,9 +129,15 @@ export function createGatewayServer(deps: {
         c.status === null ? [] : [{ pid, status: c.status }],
       ),
     connCount: () => conns.size,
-    deliver: (folder, make) =>
+    deliver: (folder, make, waitMs) =>
       new Promise((resolve) => {
-        const w = { folder, make, deadline: Date.now() + waitMs, resolve, ref: null }
+        const w = {
+          folder,
+          make,
+          deadline: Date.now() + (waitMs ?? defaultWaitMs),
+          resolve,
+          ref: null,
+        }
         waiters.push(w)
         trySend(w)
         armTicker()

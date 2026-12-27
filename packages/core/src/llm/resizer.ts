@@ -15,6 +15,11 @@
  * （base64 编码后）是 Anthropic 的强制线。
  * 两条都在限内的图**原样放行不重编码**：重编码有损，白扔质量。
  *
+ * 以上是**单张**的线。另有**总量**线 MAX_TOTAL_IMAGE_BASE64_BYTES（40MiB）：
+ * 单张都合规，几十张截图累加起来也能把网关的请求体上限撑爆（2026-12-20
+ * 实测 43 张 = 50.8MiB > 50MiB → 400 invalid_request、不可重试、整轮卡死）。
+ * 超线从最老的图换成占位文本（enforceImageTotalBudget），同样只动发出的一份。
+ *
  * 失败降级的总原则：**请求永不因图炸**。
  * - 解码失败（垃圾 base64 / 非 image 数据）→ 占位 TextPart
  * - 压不到 5MB 以内 → 占位 TextPart
@@ -30,6 +35,16 @@ import type { Capabilities, ImagePart, Message, Part } from './types'
 const MAX_EDGE = 2048
 /** base64 字符的字节长度上限。Anthropic 图片 5MB 线 */
 const MAX_BASE64_BYTES = 5 * 1024 * 1024
+/**
+ * 发送侧图片总字节上限（base64 字符数）。单张线管「一张能不能发」，这条管
+ * 「整个请求的图加起来能不能发」——2026-12-20 真机：43 张 view_image 截图
+ * 单张都在线内、原样直发，base64 合计 50.8MiB，超过网关 50MiB（52,428,800
+ * 字节）的请求体上限 → 400 invalid_request、整轮卡死。定 40MiB 给文本 /
+ * system / tools 留 10MiB 余量
+ */
+const MAX_TOTAL_IMAGE_BASE64_BYTES = 40 * 1024 * 1024
+/** 总量超线后丢掉的图在 context 里留的占位文本（同 stripImagesWhenUnsupported 的形态） */
+const OMITTED_TOO_LARGE = '[图片已省略：单次请求体积超过上限]'
 /** 压缩档 */
 const JPEG_QUALITIES = [85, 70, 55, 40]
 /** 压缩结果缓存，上限 64 张（压过的 JPEG 每张约 0.5MB，最多 30MB 量级） */
@@ -197,6 +212,7 @@ const PLACEHOLDER = '[图片已省略：当前模型不支持图片输入]'
 async function shrinkToolImages(
   part: Extract<Part, { type: 'tool_result' }>,
   photon: Photon,
+  cacheDir?: string,
 ): Promise<Part> {
   if (!part.images || part.images.length === 0) return part
   const kept: ImagePart[] = []
@@ -204,7 +220,7 @@ async function shrinkToolImages(
   let changed = false
   // part.images 是 ImagePart[]（自带 type），不是入口侧的 ImageInput
   for (const img of part.images) {
-    const result = await shrinkCached(img, () => shrinkPart(img, photon))
+    const result = await shrinkCached(img, () => shrinkPart(img, photon), cacheDir)
     if (result.type === 'image') {
       changed = changed || result.data !== img.data
       kept.push(result)
@@ -221,8 +237,73 @@ async function shrinkToolImages(
   return { ...rest, output, ...(kept.length > 0 ? { images: kept } : {}) }
 }
 
+function imageBase64Bytes(part: Part): number {
+  if (part.type === 'image') return part.data.length
+  if (part.type === 'tool_result' && part.images) {
+    return part.images.reduce((sum, img) => sum + img.data.length, 0)
+  }
+  return 0
+}
+
+/**
+ * 发出的一份图片总字节超线时，**从最老的图开始**换成占位文本，直到降到线内。
+ * 没超线原样返回（数组与消息引用都不换——regions 按引用圈保底区）。
+ *
+ * 只动发出的一份：调用方用返回值发请求，库里原图不动。每轮从库重新组装，
+ * 同一份历史算出的结果一致，前缀不会每轮抖。
+ */
+export function enforceImageTotalBudget(
+  messages: Message[],
+  limit = MAX_TOTAL_IMAGE_BASE64_BYTES,
+): Message[] {
+  let total = 0
+  for (const message of messages) {
+    for (const part of message.parts) total += imageBase64Bytes(part)
+  }
+  if (total <= limit) return messages
+  const next = [...messages]
+  for (let i = 0; i < next.length && total > limit; i++) {
+    const message = next[i]
+    if (!message) continue
+    let changed = false
+    const parts: Part[] = []
+    for (const part of message.parts) {
+      if (total <= limit) {
+        parts.push(part)
+        continue
+      }
+      if (part.type === 'image') {
+        total -= part.data.length
+        parts.push({ type: 'text', text: OMITTED_TOO_LARGE })
+        changed = true
+        continue
+      }
+      if (part.type === 'tool_result' && part.images && part.images.length > 0) {
+        const kept: ImagePart[] = []
+        const notes: string[] = []
+        for (const img of part.images) {
+          if (total > limit) {
+            total -= img.data.length
+            notes.push(OMITTED_TOO_LARGE)
+          } else {
+            kept.push(img)
+          }
+        }
+        const { images: _removed, ...rest } = part
+        const output = notes.length > 0 ? `${part.output}\n${notes.join('\n')}` : part.output
+        parts.push({ ...rest, output, ...(kept.length > 0 ? { images: kept } : {}) })
+        changed = true
+        continue
+      }
+      parts.push(part)
+    }
+    if (changed) next[i] = { ...message, parts }
+  }
+  return next
+}
+
 /** 入口：遍历消息，替换所有 ImagePart。其余 part/消息结构原样 */
-export async function resizeImageParts(messages: Message[]): Promise<Message[]> {
+export async function resizeImageParts(messages: Message[], cacheDir?: string): Promise<Message[]> {
   // 先扫有没有图，没有直接返回——不碰 photon。加载失败会打一次警告
   // （失败记忆），纯文本轮不该见到 [resizer] 字样
   const hasImage = messages.some(
@@ -232,14 +313,14 @@ export async function resizeImageParts(messages: Message[]): Promise<Message[]> 
   )
   if (!hasImage) return messages
   const photon = await loadPhoton()
-  if (!photon) return messages
+  if (!photon) return enforceImageTotalBudget(messages)
   const next: Message[] = []
   for (const message of messages) {
     let changed = false
     const parts: Part[] = []
     for (const part of message.parts) {
       if (part.type === 'tool_result' && part.images && part.images.length > 0) {
-        const result = await shrinkToolImages(part, photon)
+        const result = await shrinkToolImages(part, photon, cacheDir)
         changed = changed || result !== part
         parts.push(result)
         continue
@@ -248,13 +329,13 @@ export async function resizeImageParts(messages: Message[]): Promise<Message[]> 
         parts.push(part)
         continue
       }
-      const result = await shrinkCached(part, () => shrinkPart(part, photon))
+      const result = await shrinkCached(part, () => shrinkPart(part, photon), cacheDir)
       changed = changed || result !== part
       parts.push(result)
     }
     next.push(changed ? { ...message, parts } : message)
   }
-  return next
+  return enforceImageTotalBudget(next)
 }
 
 /** 缩略图边长（px）。webview 列表行内显示用 */

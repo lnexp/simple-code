@@ -153,7 +153,7 @@ export function resolveImageModel(
   return { model: ref.model, baseUrl: provider.baseUrl, apiKey: expandEnv(provider.apiKey, env) }
 }
 
-/** 配置里所有可选的模型，按 provider 分组的顺序拍平。给选择器用 */
+/** 配置里所有可选的模型，按 provider 分组的顺序拍平（设置页等用） */
 export function listModels(config: Config): ModelRef[] {
   return Object.entries(config.providers).flatMap(([provider, spec]) =>
     Object.keys(spec.models).map((model) => ({ provider, model })),

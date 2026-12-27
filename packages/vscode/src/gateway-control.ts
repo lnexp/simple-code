@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { parseChats } from './gateway-assistant.ts'
 import type { GatewayCheck } from './protocol.ts'
 
 /**
@@ -168,4 +169,30 @@ export async function checkLarkCli(nodeBin: string, larkCli: string): Promise<Ga
     }
   }
   return { larkCli, installed: true, version: versionRun.out.trim(), auth }
+}
+
+/** 设置页「个人助手」分区「加载我的群」（12-07）：user 身份拉群列表给白名单
+ *  勾选。命令与网关侧 refreshGroupSizes 同口径（gateway-assistant-groups.ts），
+ *  解析复用 parseChats——只留群行。失败回 error（给排查提示），chats 空 */
+export async function listLarkGroups(
+  nodeBin: string,
+  larkCli: string,
+): Promise<{ chats: { id: string; name: string }[]; error: string | null }> {
+  const r = await run(nodeBin, [
+    larkCli,
+    'im',
+    '+chat-list',
+    '--as',
+    'user',
+    '--types',
+    'group',
+    '--page-size',
+    '100',
+    '--page-all',
+  ])
+  if (r.code !== 0) {
+    return { chats: [], error: r.err.slice(-200) || `退出码 ${r.code}` }
+  }
+  const rows = parseChats(r.out).filter((c) => c.isGroup)
+  return { chats: rows.map((c) => ({ id: c.chat_id, name: c.name })), error: null }
 }

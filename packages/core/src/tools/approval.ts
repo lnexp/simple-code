@@ -185,7 +185,7 @@ function classifyAt(
       followScopes(entered, s.scopes ?? [], real)
       applyAssigns(s.assigns, real, runtime)
       const v = judge(s.lead, s.items, root, cfg, real, { rawCmd: cmd, depth })
-      // deny（禁令档）立即短路：memory 写、sudo 不参与段合并——合并卡
+      // deny（禁令档）立即短路：memory 写、sudo、rm 硬拒不参与段合并——合并卡
       // 是 ask 语义（always 键采集），禁令没有「允许一次」可谈
       if (v.kind === 'deny') return v
       if (v.kind === 'ask') asks.push(v)
@@ -604,9 +604,88 @@ function judge(
       }
   }
 
+  // rm 家目录/根/顶层系统目录硬拒（2026-12-16）：在命令/路径规则之前，
+  // 不弹卡、不可批（与 sudo 同级）；askCommands 与批键都罩不住
+  const rmVerdict = rmHardDeny(lead, items, root, real, { fromFallback, head })
+  if (rmVerdict) return rmVerdict
+
   const v = commandRules(lead, items, cfg)
   if (v) return v
   return pathRules(lead, items, root, cfg, real, { fromFallback, head })
+}
+
+/** rm 的硬拒目标解析：把 token 按 pathVerdict 同一套规则归一到绝对落点，
+ *  返回 [字面落点, 解析软链接后落点]（macOS 的 /etc、/tmp、/var 是 /private/*
+ *  的软链——两边都要查，否则顶层目录换个马甲就逃了）。算不出（含变量、
+ *  cwd 未知、其他替换）返回 null——与「算不出不拦」同口径 */
+function rmTargetAbs(raw: string, token: string, root: string, real: RealCtx): string[] | null {
+  const t = expandPathPrefix(raw, token, real)
+  if (/[$`]/.test(t)) return null
+  let cur: string | null = t
+  if (t.split('/').includes('..')) cur = dotdotPathOf(t, real)
+  if (cur === null) return null
+  if (!isAbsolute(cur) && !cur.startsWith('~')) {
+    if (real.cwd === null) return null
+    cur = resolve(real.cwd, cur)
+  }
+  if (cur.startsWith('~')) cur = expandTilde(cur)
+  if (!isAbsolute(cur)) return null
+  return [resolve(cur), resolve(resolveSymlinked(cur, root))]
+}
+
+/** 家目录/根/任意顶层目录（含 /*、~/* 整盘通配与 /private/<x>）→ 中文名，否则 null */
+function rmDangerLabel(abs: string, homeDirs: Set<string>): string | null {
+  for (const home of homeDirs) {
+    if (abs === home) return '家目录'
+    if (abs === `${home}/*`) return '家目录的全部内容'
+  }
+  if (abs === '/') return '根目录'
+  if (abs === '/*') return '根目录的全部内容'
+  if (/^\/[^/]+$/.test(abs) || /^\/private\/[^/]+$/.test(abs)) return `顶层目录 ${abs}`
+  return null
+}
+
+/** rm 硬拒（2026-12-16，参照 CC 2.1.347：refuses to `rm` your home folder,
+ *  the whole disk or a top-level system folder）：此前这类目标只走项目外
+ *  ask——attended 下仍可被批一次。脚本体里的 rm 静态算不到（SC 不解析
+ *  脚本内容），残余风险照旧 */
+function rmHardDeny(
+  lead: string,
+  items: Item[],
+  root: string,
+  real: RealCtx,
+  seg: { fromFallback: boolean; head: number },
+): ApprovalVerdict | null {
+  const bare = unquote(lead)
+  if (bare !== 'rm' && !bare.endsWith('/rm')) return null
+  let rootReal = root
+  try {
+    rootReal = realpathSync(root)
+  } catch {
+    /* 假 root（测试）：用字面 */
+  }
+  const homes = new Set([resolve(homedir())])
+  if (real.env.HOME) homes.add(resolve(real.env.HOME))
+  for (const [idx, item] of items.entries()) {
+    if (item.redirect || item.subst) continue
+    if (seg.fromFallback && idx <= seg.head) continue
+    const token = unquote(item.text)
+    if (token === '' || token === '-' || token.startsWith('-')) continue
+    if (SHELL_RESERVED.has(token)) continue
+    const absList = rmTargetAbs(item.text, token, rootReal, real)
+    if (absList === null) continue
+    let label: string | null = null
+    for (const abs of absList) {
+      label = rmDangerLabel(abs, homes)
+      if (label) break
+    }
+    if (label)
+      return {
+        kind: 'deny',
+        reason: `rm 硬拒：禁止删除${label}（${token}）——家目录、根目录与顶层系统目录不可删，需要清理时请指定具体子目录或让用户自己执行`,
+      }
+  }
+  return null
 }
 
 /** 自定义审批规则（askCommands）。2026-11-04 拍板：命令维彻底 OC 化——
@@ -618,8 +697,8 @@ function commandRules(lead: string, items: Item[], cfg: ApprovalConfig): Approva
   // 枚举判定，路径维照常兜底；剩余风险=代码体内动作（用户已接受
   // 该风险换低打扰——与 OC 的「bash 全权裸放」对齐）
 
-  // sudo 是唯一保留的内置禁令（2026-11-04 OC 化时用户点名留下）：
-  // 提权后一切判定失效——审批体系自身的前提而非偏好
+  // sudo 禁令（2026-11-04 OC 化时用户点名留下；rm 硬拒另见 rmHardDeny，
+  // 2026-12-16 补）：提权后一切判定失效——审批体系自身的前提而非偏好
   if (lead === 'sudo') {
     return {
       kind: 'deny',

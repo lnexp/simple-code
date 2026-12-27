@@ -1,4 +1,4 @@
-// spawn 同步 throw（南夷非 7 天日志 70 次 spawn EBADF）不得炸穿「工具
+// spawn 同步 throw（真机 7 天日志 70 次 spawn EBADF）不得炸穿「工具
 // 永不抛」契约——run.ts 的工具调用只有 finally 没有 catch，同步 throw
 // 直接终止整轮 turn。这条用 mock 复现：spawn 抛 EBADF，execute 应返回
 // 工具错误而不是 reject

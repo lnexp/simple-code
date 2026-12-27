@@ -80,6 +80,7 @@ async function handleSlash(
     const window_ = session.config.model.contextWindow
     const used =
       num('overhead') +
+      num('dynIndex') +
       num('cold') +
       num('warm') +
       num('hot') +
@@ -90,7 +91,7 @@ async function handleSlash(
     const pct = ((used / window_) * 100).toFixed(1)
     sink.err(
       `上下文 ${Math.round(used)}/${window_}（${pct}%）· 记录于 ${String(tail.at ?? '?')}\n` +
-        `冷 ${num('cold')} · 温 ${num('warm')} · 热 ${num('hot')} · 已卸载 ${num('stub')} · 未卸载 ${num('live')} · 保底 ${num('floor')}（token）\n`,
+        `常驻 ${num('overhead')} · 索引 ${num('dynIndex')} · 冷 ${num('cold')} · 温 ${num('warm')} · 热 ${num('hot')} · 已卸载 ${num('stub')} · 未卸载 ${num('live')} · 保底 ${num('floor')}（token）\n`,
     )
     return true
   }

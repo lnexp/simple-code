@@ -141,11 +141,6 @@ function recordingTool(output: string): { tool: Tool; inputs: unknown[] } {
   return { tool, inputs }
 }
 
-const stubArchive = (request: Request): string =>
-  // notice 的格式是「# [已卸载，完整内容见 <路径>]」——从最后一条带 notice 的
-  // part 里把归档路径抠出来，断言存根格式时用
-  JSON.stringify(request.messages ?? []).match(/已卸载，完整内容见 ([^\]]+)\]/)?.[1] ?? ''
-
 const commandOf = (request: Request, id: string): string | undefined =>
   (request.messages ?? [])
     .flatMap((m) => m.parts)
@@ -170,6 +165,12 @@ const runBash = (command: string) =>
 
 describe('卸载存根与工具命令的接缝', () => {
   it('即使模型把 notice 原样抄进命令，也只是注释——真 bash 跑一遍', async () => {
+    // 新格式（2026-12-12 起，不挂路径）：# 开头的 notice 是 no-op
+    const minimal = await runBash(`echo done\n# [已卸载]`)
+    expect(minimal.code).toBe(0)
+    expect(minimal.out).toContain('done')
+    expect(minimal.out).not.toContain('command not found')
+
     // 新格式（clipShell 的产物形状）：# 开头的 notice 是 no-op
     const good = await runBash(
       `echo done\n# [已卸载，完整内容见 .simple-code/memory/turns/turn-000001.jsonl]`,
@@ -260,7 +261,7 @@ describe('卸载存根与工具命令的接缝', () => {
     expect(stubbed).toContain('已卸载') // 截断存根生效了
     console.log('模型看到的 t1 存根 command =', JSON.stringify(stubbed))
     // 断口对齐了行边界：头部是完整的第一行，不是半截
-    expect(stubbed).toBe(`python3 - <<'PYEOF'\n# [已卸载，完整内容见 ${stubArchive(second!)}]`)
+    expect(stubbed).toBe(`python3 - <<'PYEOF'\n# [已卸载]`)
     // notice 带 # 前缀——这就是「被抄走也无害」的全部机制
     expect(stubbed!.split('\n').at(-1)).toMatch(/^# \[已卸载/)
   })

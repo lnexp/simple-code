@@ -60,11 +60,31 @@ function fakeSession(options: { events?: AgentEvent[]; hang?: boolean; vision?: 
   // 环的比例要跟着变，值都一样就测不出「分母有没有跟着刷」
   const specs: Record<
     string,
-    { effort: Effort; capabilities: { images: boolean }; contextWindow: number }
+    {
+      effort: Effort
+      capabilities: { images: boolean }
+      contextWindow: number
+      cacheTtlMs: number
+    }
   > = {
-    'p/fake-model-1': { effort: 'high', capabilities: { images: true }, contextWindow: 200_000 },
-    'p/fake-model-2': { effort: 'medium', capabilities: { images: false }, contextWindow: 128_000 },
-    'q/fake-model-1': { effort: 'low', capabilities: { images: false }, contextWindow: 64_000 },
+    'p/fake-model-1': {
+      effort: 'high',
+      capabilities: { images: true },
+      contextWindow: 200_000,
+      cacheTtlMs: 10_800_000,
+    },
+    'p/fake-model-2': {
+      effort: 'medium',
+      capabilities: { images: false },
+      contextWindow: 128_000,
+      cacheTtlMs: 300_000,
+    },
+    'q/fake-model-1': {
+      effort: 'low',
+      capabilities: { images: false },
+      contextWindow: 64_000,
+      cacheTtlMs: 1_800_000,
+    },
   }
   const config = {
     provider: 'p',
@@ -131,6 +151,7 @@ function fakeSession(options: { events?: AgentEvent[]; hang?: boolean; vision?: 
       floor: mem.floor ?? null,
     }),
     lastTurnError: () => null,
+    lastResponseAt: () => null,
     historyPage: (cursor: number | null, _limit: number, options?: { live?: boolean }) => {
       void _limit
       pageCalls.push({ cursor, live: options?.live ?? false })
@@ -302,6 +323,9 @@ describe('ready 握手', () => {
         attendance: 'attended',
         imagesEnabled: false,
         contextWindow: 0,
+        // 倒计时两字段（session 没建：TTL 是初值 0、起点 null——不渲染）
+        cacheTtlMs: 0,
+        lastResponseAt: null,
       },
       // 排队快照（turn-queue.ts）：webview 是无状态投影，重载/切目录后要补推
       { type: 'turnQueue', main: { paused: false, items: [] }, tasks: {} },
@@ -337,6 +361,10 @@ describe('ready 握手', () => {
       imagesEnabled: true,
       // 窗口同样是模型级：底栏环形水位拿它当分母
       contextWindow: 200_000,
+      // 缓存寿命也模型级：底栏「缓存 N 分」的满值分母（fake session 的
+      // lastResponseAt 恒 null——起点断言在 webview 侧的挂载测试里测）
+      cacheTtlMs: 10_800_000,
+      lastResponseAt: null,
       // 新任务状态的初值（task-draft.ts）：默认模型 = 配置默认；假 config
       // 不是真配置，selectModel 逐个解析都失败记 null——这里只验接线，真
       // 解析见 task-draft.test.ts
@@ -459,6 +487,9 @@ describe('运行状态', () => {
       attendance: 'attended',
       imagesEnabled: false,
       contextWindow: 0,
+      // 同「ready 立刻回」那条：session 没建起来，倒计时字段保持初值
+      cacheTtlMs: 0,
+      lastResponseAt: null,
     })
   })
 
@@ -1156,6 +1187,50 @@ describe('会话延续', () => {
     expect(footers).toEqual(['old-model/4321', '/'])
   })
 
+  it('一轮的累计用量随 step_finish 相加，收口 state.footer.usage 带出去', async () => {
+    const h = harness({
+      events: [
+        { type: 'text_start' },
+        { type: 'text_delta', text: '答' },
+        {
+          type: 'step_finish',
+          usage: {
+            inputTokens: 10,
+            outputTokens: 2,
+            cacheCreationInputTokens: 0,
+            cacheReadInputTokens: 90,
+            reasoningTokens: 0,
+          },
+          contextTokens: 100,
+        },
+        {
+          type: 'step_finish',
+          usage: {
+            inputTokens: 20,
+            outputTokens: 3,
+            cacheCreationInputTokens: 5,
+            cacheReadInputTokens: 50,
+            reasoningTokens: 0,
+          },
+          contextTokens: 120,
+        },
+      ],
+    })
+    h.bridge.handle({ type: 'ready' })
+    await settle()
+    h.bridge.handle({ type: 'send', text: '问题' })
+    await settle()
+    const state = h.posted
+      .filter((m): m is Extract<ToWebview, { type: 'state' }> => m.type === 'state')
+      .at(-1)
+    expect(state?.footer?.usage).toEqual({
+      inputTokens: 30,
+      outputTokens: 5,
+      cacheCreationInputTokens: 5,
+      cacheReadInputTokens: 140,
+    })
+  })
+
   it('**跑着的时候关面板不打断，跑完才释放**', async () => {
     const h = harness({ events: [{ type: 'text_start' }], hang: true })
     h.bridge.handle({ type: 'ready' })
@@ -1213,6 +1288,7 @@ describe('会话延续', () => {
             meta: null,
             elapsedMs: null,
             finishedAt: null,
+            usage: null,
           },
         ],
         next: 12,

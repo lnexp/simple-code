@@ -1,7 +1,9 @@
 import { existsSync, statSync as fsStatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import type {
+  TaskCloseRequest,
+  TaskCloseResponse,
   TaskDispatchRequest,
   TaskDispatchResponse,
   TaskModelsRequest,
@@ -18,13 +20,14 @@ import {
   forwardLine,
   getSession,
   logRun,
+  readAssistantFolder,
   resolveNodeBin,
   scopeOf,
 } from '@simple-code/core'
 import * as vscode from 'vscode'
 import { createBridge } from './bridge.ts'
 import { editorRef, fileNameFromLabel, globEscape, tabRef } from './editor-ref.ts'
-import { checkLarkCli, gatewayPaths, readGatewayConfig } from './gateway-control.ts'
+import { checkLarkCli, gatewayPaths, listLarkGroups, readGatewayConfig } from './gateway-control.ts'
 import { readPushOn, writePushOn } from './gateway-core.ts'
 import { renderHtml } from './html.ts'
 import { bestCandidate } from './openfile-resolve.ts'
@@ -154,20 +157,30 @@ export class ChatPanel implements vscode.WebviewViewProvider {
     // 初始 folder 上面的 pickFolder 已经算好（含 saved 回落）
     this.router ??= createRouter({
       post: (msg) => void this.view?.webview.postMessage(msg),
-      createBridge: (f, post, onTurnEnd) =>
-        createBridge({
+      createBridge: (f, post, onTurnEnd) => {
+        // 助手目录判定（M3 §5.3，与 assistantRoleFor / robot.ts 同口径）：
+        // resolve 归一化防 ~ 展开与尾斜杠差异；每 folder 建一次 bridge 读
+        // 一次配置，改助手配置重开面板生效
+        const af = readAssistantFolder(join(homedir(), '.simple-code'))
+        return createBridge({
           // post 由路由层注入（后台过滤）；这里只接最终出口——view 可能换
           post: (msg) => void post(msg),
-          session: async (requestApproval, onTurnStart) =>
-            getSession(f, { requestApproval, onTurnStart, ...(await this.remoteGlobalPath()) }),
+          session: async (requestApproval, onTurnStart, onIndexRendered) =>
+            getSession(f, {
+              requestApproval,
+              onTurnStart,
+              onIndexRendered,
+              ...(await this.remoteGlobalPath()),
+            }),
           // 任务 session（task-v3）：同一个库同一个 root，owner 域 +
           // skipLock（同进程对话已持锁，第二个 acquireLock 会撞自己）
-          taskSession: async (manifest, requestApproval, onTurnStart) =>
+          taskSession: async (manifest, requestApproval, onTurnStart, onIndexRendered) =>
             getSession(f, {
               task: scopeOf(manifest),
               skipLock: true,
               requestApproval,
               onTurnStart,
+              onIndexRendered,
               ...(await this.remoteGlobalPath()),
             }),
           // 分支模型选择的持久化（2026-09-22 拍板）：键 = 任务目录本身，
@@ -208,6 +221,19 @@ export class ChatPanel implements vscode.WebviewViewProvider {
               }
               return checkLarkCli(await resolveNodeBin(), larkCli)
             },
+          },
+          // 设置页「个人助手」分区「加载我的群」（12-07）：user 身份跑
+          // chat-list，命令口径与网关侧同一套（listLarkGroups 里对齐）
+          assistantChats: async () => {
+            const larkCli = readGatewayConfig(gatewayPaths().config)?.larkCli
+            if (larkCli === undefined) {
+              return {
+                chats: [],
+                error:
+                  '网关配置缺 larkCli——装好 lark-cli 后把绝对路径写进 ~/.simple-code/gateway/config.json',
+              }
+            }
+            return listLarkGroups(await resolveNodeBin(), larkCli)
           },
           // 设置页「桌面机器人」开关（2026-11-18 用户拍板）：转发机器人
           // 插件的 enable/disable 命令，进程操作不进 SC；安装复用 installRobot
@@ -284,12 +310,14 @@ export class ChatPanel implements vscode.WebviewViewProvider {
               })
           },
           folder: f,
+          isAssistant: af !== null && resolve(af) === resolve(f),
           onTurnEnd,
           savedChoice: () =>
             asSavedChoice(this.state.get(modelKey(f)) ?? this.state.get(MODEL_KEY)),
           saveChoice: (choice) => void this.state.update(modelKey(f), choice),
           clearChoice: () => void this.state.update(modelKey(f), undefined),
-        }),
+        })
+      },
       folders: () => folderList(),
       saveFolder: (f) => void this.state.update(FOLDER_KEY, f),
       onChange: () => this.fireRobotChange(),
@@ -433,6 +461,34 @@ export class ChatPanel implements vscode.WebviewViewProvider {
   }
   taskSendList(req: TaskSendListRequest): TaskSendListResponse {
     return this.router?.taskSendList(req) ?? { ok: false, error: '面板还没打开' }
+  }
+
+  /** task_send --close（2026-12-11 拍板）：派单方关
+   *  自己派出的任务。close 异步（排空摘要，欠账时可能几十秒），CLI 侧超时
+   *  已放宽——这里如实透传，等完成再回 */
+  taskClose(req: TaskCloseRequest): Promise<TaskCloseResponse> {
+    return this.router?.taskClose(req) ?? Promise.resolve({ ok: false, error: '面板还没打开' })
+  }
+
+  /** 跨项目续派（12-12 拍板）：网关 xsend 转来。folder 定 bridge，判据在
+   *  任务中心（manifest.origin）。返回 null = 已入队/开轮 */
+  taskSendByOrigin(
+    folder: string,
+    task: string,
+    text: string,
+    originFolder: string,
+  ): string | null {
+    // 不能写 `?? '面板还没打开'`：成功时返回 null 会被 ?? 换成错误文案
+    // （gatewaySend 同坑，真机验收 15:00 抓到过）
+    if (this.router === undefined) return '面板还没打开'
+    return this.router.taskSendByOrigin(folder, task, text, originFolder)
+  }
+
+  /** 跨项目关闭（12-12 拍板）：close 异步要排空摘要——如实等完成再回 */
+  taskCloseByOrigin(folder: string, task: string, originFolder: string): Promise<string | null> {
+    return (
+      this.router?.taskCloseByOrigin(folder, task, originFolder) ?? Promise.resolve('面板还没打开')
+    )
   }
 
   /** $SIMPLE_CODE_WAKE 闹钟：注册到 router 的闹钟中心。兜底同上 */

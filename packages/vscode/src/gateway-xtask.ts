@@ -14,7 +14,8 @@ import type {
   CliXRequest,
   CliXRow,
 } from '@simple-code/core/src/session/task-endpoint.ts'
-import type { XtaskResult } from './gateway-protocol.ts'
+import { REPLY_TAG_RULE } from './gateway-assistant.ts'
+import type { Ack, XtaskResult } from './gateway-protocol.ts'
 import type { GatewayServer } from './gateway-serve.ts'
 import type { RobotTask } from './robot-feed.ts'
 
@@ -30,23 +31,30 @@ import type { RobotTask } from './robot-feed.ts'
  * send_input 不做（定案 16）、wait 不做（结果异步回 turn）。
  */
 
-/** 任务书固定说明（§4）：来源目录取配置 folder，不写死路径。放任务书第二段
- *  而不是最前——首行是任务名（tasks.ts nameOf 取第一行前 20 字），放最前
- *  会让所有派出的任务都叫「〔个人助手派发〕来自 …」（12-04 17:36 真机）；
- *  结尾的 \n\n 兼作固定说明与正文之间的分隔 */
+/** 任务书固定说明（§4，默认只读）：来源目录取配置 folder，不写死路径。放第二段
+ *  而不是最前——首行是任务名（nameOf 取前 20 字），放最前所有任务都会叫
+ *  「〔个人助手派发〕来自 …」（12-04 17:36 真机）；结尾 \n\n 兼作分隔 */
 const fixedNote = (assistantFolder: string): string =>
   `〔个人助手派发〕来自 ${assistantFolder} 主任务。本任务只调查：读代码、查日志、` +
   '跑只读命令，给出结论和出处（文件:行、命令输出）；不改文件、不提交、不 push。' +
   '结论首句写答案——回执会原样转给个人助手。\n\n'
 
+/** 执行版固定说明（--write，12-12 拍板）：用户授意才放宽只读——改文件、
+ *  写文档、跑脚本、本地 commit 可以；push/发布/破坏性外部操作仍禁止 */
+const fixedNoteWrite = (assistantFolder: string): string =>
+  `〔个人助手派发〕来自 ${assistantFolder} 主任务（用户授意执行）。` +
+  '允许按任务书改文件、写文档、跑脚本或本地 commit，禁止 push、发布或破坏性外部操作。' +
+  '结论首句写答案——回执会原样转给个人助手。\n\n'
+
 /** 任务书拼装：首行（任务名）+ 空行 + 固定说明 + 正文。首行与正文之间原有的
  *  分隔空行让给固定说明结尾的 \n\n，即「标题\n\n正文」拼成
  *  「标题\n\n固定说明\n\n正文」；任务书只有一行时正文为空 */
-const briefOf = (brief: string, assistantFolder: string): string => {
+const briefOf = (brief: string, assistantFolder: string, write: boolean): string => {
   const nl = brief.indexOf('\n')
   const head = nl === -1 ? brief : brief.slice(0, nl)
   const tail = nl === -1 ? '' : brief.slice(nl + 1).replace(/^\n/, '')
-  return head + '\n\n' + fixedNote(assistantFolder) + tail
+  const note = write ? fixedNoteWrite(assistantFolder) : fixedNote(assistantFolder)
+  return head + '\n\n' + note + tail
 }
 
 /** --all 的中文状态（/列表 卡片的 stateText 带时长，这里给 bin 一行一个用） */
@@ -118,9 +126,13 @@ export function createXtask(deps: {
     if (inflight.has(e.id)) return false // 另一路正在投这条，不重复
     inflight.add(e.id)
     try {
+      // 回执轮与 pollTurn/kickoffTurn 同带〔待回复〕判定（12-11 拍板补的
+      // 漏标缺口：规则原文自己说「回执到达的那轮带结论再写」，但此前
+      // 只拼在消息批次输入里，12-09~11 回执轮 19 个只标 2 个）
       const text =
         `${TASK_RESULT_HEAD}${e.folder} · ${e.task} · ${e.status}\n` +
-        `${e.reply === '' ? '（没有回复文本）' : e.reply}`
+        `${e.reply === '' ? '（没有回复文本）' : e.reply}` +
+        REPLY_TAG_RULE
       const ack = await deps.server.deliver(e.origin.folder, (ref) => ({
         type: 'send',
         ref,
@@ -161,7 +173,19 @@ export function createXtask(deps: {
     })()
   }
 
-  /** CLI 直连请求（task-bin --folder / task-send --all） */
+  /** 目标目录有没有打开的窗口（定案 18：不在线立即拒、不挂起） */
+  const isOnline = (folder: string): boolean =>
+    deps.server.windows().some((w) => w.status.tasks.some((t) => t.folder === folder))
+
+  /** deliver 结果 → CLI 回复的收口：null = 等超时没响应；ok = 窗口拒绝带理由 */
+  const tailOf = (ack: Ack | null, folder: string, waited: string, verb: string): CliXReply =>
+    ack === null
+      ? { ok: false, error: `目标窗口没有响应（等了 ${waited}）：${folder}` }
+      : ack.ok
+        ? { ok: true }
+        : { ok: false, error: ack.reason ?? `目标窗口拒绝了${verb}` }
+
+  /** CLI 直连请求（task-bin --folder / task-send --all 与 --folder 续派关闭） */
   const onCli = async (req: CliXRequest): Promise<CliXReply> => {
     const af = deps.assistantFolder
     if (af === null || !sameFolder(req.root, af))
@@ -187,12 +211,40 @@ export function createXtask(deps: {
       }
       return { ok: true, rows }
     }
-    // dispatch（定案 18：目标窗口不在线不派、不挂起）
-    const online = deps.server
-      .windows()
-      .some((w) => w.status.tasks.some((t) => t.folder === req.folder))
-    if (!online) return { ok: false, error: `目标目录没有打开的 VS Code 窗口：${req.folder}` }
-    const brief = briefOf(req.brief, af)
+    if (!isOnline(req.folder))
+      return { ok: false, error: `目标目录没有打开的 VS Code 窗口：${req.folder}` }
+    // 续派（12-12）：给助手自己派出的任务发消息（跑着=插话，停着=唤醒）；
+    // origin 带助手目录——窗口侧 tasks.sendByOrigin 按 manifest.origin 校验
+    if (req.type === 'cli-send') {
+      const ack = await deps.server.deliver(req.folder, (ref) => ({
+        type: 'xsend',
+        ref,
+        folder: req.folder,
+        task: req.task,
+        text: req.text,
+        origin: { folder: af, owner: '' },
+      }))
+      const ok = ack?.ok === true
+      deps.log({ ev: 'gateway_xtask_send', from: af, folder: req.folder, task: req.task, ok })
+      return tailOf(ack, req.folder, '30 秒', '续派')
+    }
+    // 关闭（12-12）：关助手自己派出的跨项目任务——判据在窗口侧
+    // tasks.closeByOrigin。deliver 等待放宽：close 要排空摘要，欠账时超 30 秒
+    if (req.type === 'cli-close') {
+      const make = (ref: number) => ({
+        type: 'xclose',
+        ref,
+        folder: req.folder,
+        task: req.task,
+        origin: { folder: af, owner: '' },
+      })
+      const ack = await deps.server.deliver(req.folder, make, 120_000)
+      const ok = ack?.ok === true
+      deps.log({ ev: 'gateway_xtask_close', from: af, folder: req.folder, task: req.task, ok })
+      return tailOf(ack, req.folder, '120 秒', '关闭')
+    }
+    // dispatch（--write = 执行版任务书，默认只读）
+    const brief = briefOf(req.brief, af, req.write === true)
     const ack = await deps.server.deliver(req.folder, (ref) => ({
       type: 'dispatch',
       ref,
@@ -209,6 +261,7 @@ export function createXtask(deps: {
       folder: req.folder,
       task: name ?? null,
       ok: ack !== null && ack.ok === true,
+      write: req.write === true,
     })
     if (ack === null) return { ok: false, error: `目标窗口没有响应（等了 30 秒）：${req.folder}` }
     if (!ack.ok) return { ok: false, error: ack.reason ?? '目标窗口拒绝了派发' }

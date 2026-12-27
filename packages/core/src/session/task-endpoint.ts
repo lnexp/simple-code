@@ -1,3 +1,6 @@
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+
 /**
  * 派任务桥的本机端点约定（task-trunk 规则 11）——宿主侧（vscode task-bridge.ts）
  * 与 bin 侧（cli task-bin.ts）共用，零依赖（bin 深 import，不拖 barrel）。
@@ -32,10 +35,29 @@ export type TaskDispatchResponse = { ok: true; name: string } | { ok: false; err
 /** 跨项目派发（personal-assistant-m2.md §3.1）：CLI 直连网关 sock 的请求。
  *  与 dispatch 走的不是一条路（不经本窗口任务桥），但类型放这里——
  *  bin（cli 包）与网关（vscode 包）两端共用一份，防漂移。root = 派它的
- *  会话所在目录（网关按它校验来源 = 助手目录） */
+ *  会话所在目录（网关按它校验来源 = 助手目录）。--write（12-12 拍板）=
+ *  用户授意执行档：任务书换成执行版固定说明（默认只读） */
 export type CliXRequest =
-  | { type: 'cli-dispatch'; root: string; folder: string; brief: string; model?: string }
+  | {
+      type: 'cli-dispatch'
+      root: string
+      folder: string
+      brief: string
+      model?: string
+      write?: true
+    }
+  | { type: 'cli-send'; root: string; folder: string; task: string; text: string }
+  | { type: 'cli-close'; root: string; folder: string; task: string }
   | { type: 'cli-list'; root: string }
+
+/** --folder 的路径规范化（task-bin / task-send 共用，94f7693）：~ / ~/ 展开为
+ *  homedir、去末尾斜杠、相对路径按 cwd resolve——网关按字符串精确比窗口
+ *  目录，原样透传会被误判「窗口没开」 */
+export function normalizeXtaskFolder(folder: string): string {
+  const expanded =
+    folder === '~' || folder.startsWith('~/') ? join(homedir(), folder.slice(1)) : folder
+  return resolve(expanded)
+}
 
 /** --all 的一行：目录 · 任务名 · 状态 · 起始时间 · 最近一句（网关汇总各窗口） */
 export type CliXRow = {
@@ -95,6 +117,12 @@ export type TaskSendListEntry = { name: string; status: string; lastLine: string
 export type TaskSendListResponse =
   | { ok: true; tasks: TaskSendListEntry[] }
   | { ok: false; error: string }
+
+/** task_send --close（2026-12-11 拍板）：派单方关
+ *  自己派出的任务，POST /close。owner = 调用方会话（主任务 ''，空串有效——
+ *  与 dispatch 同一口径）。校验同步拒绝；通过后等 close 排完摘要才回 ok */
+export type TaskCloseRequest = { root: string; task: string; owner: string }
+export type TaskCloseResponse = { ok: true } | { ok: false; error: string }
 
 /** $SIMPLE_CODE_WAKE（loop-interrupt.md §5）：闹钟。三种形态：
  *  --after 30m（相对）｜--at 08:00（绝对，已过则明天）｜--until-ok "命令"

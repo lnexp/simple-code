@@ -379,7 +379,6 @@ describe('bash / 环境变量白名单', () => {
       'SIMPLE_CODE_APPLY_PATCH',
       'SIMPLE_CODE_MEMORY',
       'SIMPLE_CODE_NOTE',
-      'SIMPLE_CODE_EVENT',
       'SIMPLE_CODE_SKILL',
       'SIMPLE_CODE_LSP',
       'SIMPLE_CODE_LSP_PORT',
@@ -398,6 +397,8 @@ describe('bash / 环境变量白名单', () => {
     expect(hostInjectedKeys.filter((k) => !passthrough.has(k))).toEqual([])
     // 对照组：白名单不是按 SIMPLE_CODE_* 前缀通放
     expect(passthrough.has('SIMPLE_CODE_API_KEY')).toBe(false)
+    // 2026-12-08 event 下线：CLI 与统计全撤，白名单不再透传该变量
+    expect(passthrough.has('SIMPLE_CODE_EVENT')).toBe(false)
   })
 
   it('白名单里没有的名字不会凭空造出空变量', async () => {

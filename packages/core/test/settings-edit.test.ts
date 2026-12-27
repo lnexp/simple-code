@@ -420,18 +420,18 @@ describe('settings-edit / 辅助模型与开关', () => {
     expect(text).toContain('"mode": "on"')
   })
 
-  it('setRecall off：删键回默认，不写 "off"；on：写 "on"', async () => {
+  it('setRecall off：写显式 "off"（默认已是 on，删键等于拨回开）；on：写 "on"', async () => {
     await writeFile(path, SAMPLE)
     await applySettingsEdit(path, { op: 'setRecall', on: false })
     let view = await readSettingsView(path)
-    expect(view.recallMode).toBeNull()
-    expect(await readFile(path, 'utf8')).not.toContain('"recall"')
+    expect(view.recallMode).toBe('off')
+    expect(await readFile(path, 'utf8')).toContain('"mode": "off"')
     await applySettingsEdit(path, { op: 'setRecall', on: true })
     view = await readSettingsView(path)
     expect(view.recallMode).toBe('on')
   })
 
-  it('setRecall off 在没有 recall 键时是无操作，不抛', async () => {
+  it('setRecall off 在没有 recall 键时创建（默认 on，关掉必须显式落盘）', async () => {
     await writeFile(
       path,
       JSON.stringify({
@@ -442,7 +442,7 @@ describe('settings-edit / 辅助模型与开关', () => {
     )
     await applySettingsEdit(path, { op: 'setRecall', on: false })
     const view = await readSettingsView(path)
-    expect(view.recallMode).toBeNull()
+    expect(view.recallMode).toBe('off')
   })
 
   it('setRecall on 在没有 recall 键时创建', async () => {

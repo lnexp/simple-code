@@ -87,7 +87,6 @@ const CONFIG = {
   // unload.test.ts 里测
   memory: {
     unloadTargetRatio: 0.001,
-    stubSteps: 1,
     keepHeadChars: 40,
     mergeFactor: 2,
     idleSummarizeDelayMs: 0,
@@ -219,7 +218,9 @@ const rowsOf = (dir: string) => {
 
 describe('合并端到端', () => {
   it('**L0 攒够 → 空闲合并只写库 → 下轮请求生效 → 重启后仍生效**', async () => {
-    const { dir, globalPath } = await workspace()
+    const { dir, globalPath } = await workspace({
+      memory: { ...CONFIG.memory, hotLeaves: 1, warmLeaves: 0 },
+    })
     const rec = recordingStream([
       says(reply('答一')),
       says(reply('答二')),
@@ -293,19 +294,90 @@ describe('合并端到端', () => {
     expect(afterRestart.split('L0：读了文件').length - 1).toBe(stillActive.length)
   })
 
+  it('**合并请求撞上 429：退避重试后仍完成合并**', async () => {
+    const { dir, globalPath } = await workspace({
+      memory: { ...CONFIG.memory, hotLeaves: 1, warmLeaves: 0 },
+      loop: { retry: { maxAttempts: 3, initialDelayMs: 1, backoffFactor: 2, maxDelayMs: 5 } },
+    })
+    const sse = (text: string) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new TextEncoder().encode(SSE(text)))
+            c.close()
+          },
+        }),
+        { status: 200 },
+      )
+    let mergeCalls = 0
+    const flakyFetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { system?: unknown }
+      const system = Array.isArray(body.system)
+        ? body.system
+            .map((b) => (typeof b === 'object' && b && 'text' in b ? String(b.text) : ''))
+            .join('')
+        : typeof body.system === 'string'
+          ? body.system
+          : ''
+      if (!system.includes('索引目录')) return sse('L0：读了文件')
+      mergeCalls++
+      if (mergeCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            type: 'error',
+            error: { type: 'rate_limit_error', message: 'slow down' },
+          }),
+          { status: 429, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return sse('L1【索引】：重试后合并')
+    }) as unknown as typeof fetch
+    const rec = recordingStream([
+      says(reply('答一')),
+      says(reply('答二')),
+      says(reply('答三')),
+      says(reply('答四')),
+      says(reply('答五')),
+    ])
+    const session = await getSession(dir, {
+      globalPath,
+      env: { TEST_KEY: KEY },
+      tools: [],
+      stream: rec.stream,
+      fetchImpl: flakyFetch,
+      skipLock: true,
+    })
+
+    await drain(session.send(long('第一个问题')))
+    await drain(session.send(long('第二个问题')))
+    await drain(session.send(long('第三个问题')))
+    for (let i = 0; i < 6; i++) await session.summarizeIdle()
+    await drain(session.send(long('第四个问题')))
+    // 合并发生在某一次 summarizeIdle 里：这一发必须自己完成 429→重试→成功，
+    // 不能靠外层再调一次补回来（那样测不出重试层有没有接上）
+    for (let i = 0; i < 8 && mergeCalls === 0; i++) {
+      const before = mergeCalls
+      await session.summarizeIdle()
+      if (mergeCalls > before) expect(mergeCalls - before).toBe(2)
+    }
+    await session.close()
+
+    expect(mergeCalls).toBe(2)
+    expect(rowsOf(dir).find((r) => r.level === 1)?.text).toContain('重试后合并')
+  })
+
   it('**级联：分批生效的 L0 先合成 L1a，下一批合成 L1b 时级联出 L2**', async () => {
     const { dir, globalPath } = await workspace({
       memory: {
         unloadTargetRatio: 0.001,
-        stubSteps: 1,
         keepHeadChars: 10,
         clipThresholdChars: 0,
-        // 三级递进（2026-09-12）：L0 进场由存根段水位驱动。夹具消息小，
-        // 默认 16k 的水位线永远不超 → 摘要永不进场 → 合并级联全部冻结。
-        // 压到 1 让每次卸载后存根段都超线，进场/合并的链路照旧被测到
-        stubTokens: 1,
         mergeFactor: 2,
         idleSummarizeDelayMs: 0,
+        indexRatio: 0.001,
+        indexMinTokens: 0,
+        hotLeaves: 0,
+        warmLeaves: 0,
       },
     })
     const stream: LoopDeps['stream'] = () =>
@@ -393,10 +465,8 @@ describe('合并端到端', () => {
     const { dir, globalPath } = await workspace({
       memory: {
         unloadTargetRatio: 0.001,
-        stubSteps: 1,
         keepHeadChars: 40,
         clipThresholdChars: 0,
-        stubTokens: 1, // 同上：水位不超线摘要不进场，对照组测不到「没合」
         mergeFactor: 5,
         idleSummarizeDelayMs: 0,
       },
@@ -452,16 +522,18 @@ describe('合并端到端', () => {
     usageMode: 'estimate' | number = 'estimate',
     seedRegions?: object,
     emptyMerge = false,
+    zones: { hotLeaves: number; warmLeaves: number } = { hotLeaves: 0, warmLeaves: 0 },
   ) => {
     const { dir, globalPath } = await workspace({
       memory: {
         unloadTargetRatio: 0.001,
-        stubSteps: 1,
         keepHeadChars: 40,
         clipThresholdChars: 0,
         mergeFactor: 2, // **攒得够**：老条件下这里必合
         idleSummarizeDelayMs: 0,
         indexRatio,
+        indexMinTokens: 0,
+        ...zones,
       },
     })
     if (seedRegions) {
@@ -496,7 +568,11 @@ describe('合并端到端', () => {
   it('**索引区没超配额就不合，哪怕条数攒够了**', async () => {
     // 预算 500（窗口 3,000 − maxTokens 500 − reserved 2,000），配额 = 500×0.5
     // = 250 token。实测索引区 4 条叶子共 155 token，装得下
-    const rows = await sixTurnsThen(0.5)
+    // 温区保底 12 条罩住全部叶子：没有溢出 L0，配额内不触发任何合并
+    const rows = await sixTurnsThen(0.5, 'estimate', undefined, false, {
+      hotLeaves: 0,
+      warmLeaves: 12,
+    })
 
     // 前提一：生效的叶子确实 ≥ mergeFactor，否则测的是「压根没攒够」
     const active = rows.filter((r) => r.level === 0 && r.inContext)
@@ -560,6 +636,9 @@ describe('合并端到端', () => {
           typeof c.cacheWrite === 'number',
       ),
     ).toBe(true)
+    // 结束原因也记（12-12 摘要截断观测）：非空但被 length 截断的摘要当正常
+    // 落库，先攒观测。夹具流 stop_reason=end_turn → 'stop'
+    expect(side.every((c) => c.finish === 'stop')).toBe(true)
   })
 
   it('**停止行去重**：空闲 tick 反复停在同一原因、成员数没变，只记一行', async () => {
@@ -642,7 +721,9 @@ describe('合并端到端', () => {
 
   it('**系数跨 reload 恢复**：建会话读 regions.jsonl 本 owner 最后一行；本会话拿不到 usage 时就用它', async () => {
     // usage 报 0 = 这个会话一直拿不到真实值，系数只能来自种子行（真实 = 估算×2）。
-    // 对照是「没超配额就不合」那条（同一个 0.5，系数 1 → 不合）
+    // indexRatio 0.9：取消缓冲带（2026-12-12）后 L0 出保底区全进场，索引区
+    // 变大——基数得让系数 1 的配额（500×0.9=450）装得下全部叶子、系数 2
+    // 缩半后（225）装不下，两组才分得开
     const seed = {
       at: 'x',
       budget: 500,
@@ -657,10 +738,27 @@ describe('合并端到端', () => {
       real: 200,
       ranges: null,
     }
-    const rows = await sixTurnsThen(0.5, 0, seed)
+    const calls: Record<string, unknown>[] = []
+    const mod = await import('../src/runlog.ts')
+    const spy = vi.spyOn(mod, 'logRun').mockImplementation((ev) => void calls.push(ev))
+    let rows: Awaited<ReturnType<typeof sixTurnsThen>>
+    try {
+      rows = await sixTurnsThen(0.9, 0, seed)
+    } finally {
+      spy.mockRestore()
+    }
     expect(rows.filter((r) => r.level === 1).length).toBeGreaterThanOrEqual(1)
+    expect(calls.some((c) => c.ev === 'merge' && c.ratio === 2 && c.quota === 225)).toBe(true)
     // 别人家的行不算：同一份种子挂在任务 owner 名下，主任务读不到 → 不合
-    const other = await sixTurnsThen(0.5, 0, { ...seed, owner: 'task-x' })
-    expect(other.filter((r) => r.level === 1)).toEqual([])
+    calls.length = 0
+    const spy2 = vi.spyOn(mod, 'logRun').mockImplementation((ev) => void calls.push(ev))
+    let other: Awaited<ReturnType<typeof sixTurnsThen>>
+    try {
+      other = await sixTurnsThen(0.9, 0, { ...seed, owner: 'task-x' })
+    } finally {
+      spy2.mockRestore()
+    }
+    expect(other.filter((r) => r.level === 1).length).toBeGreaterThanOrEqual(1)
+    expect(calls.some((c) => c.ev === 'merge' && c.ratio === 2)).toBe(false)
   })
 })

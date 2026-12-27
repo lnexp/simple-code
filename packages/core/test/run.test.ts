@@ -1206,9 +1206,6 @@ function spyMemory(over: Partial<NonNullable<LoopDeps['memory']>> = {}) {
     lastResponseAt: () => null,
     markResponded: () => {},
     floorTokens: 1,
-    // 默认大值=水位检查不触发；要测三级递进第二级的用例自己覆盖成小值
-    stubTokens: 1e9,
-    stubSteps: 1e9,
     // 测试里关掉余量，让预算就是 contextWindow - maxTokens，好算
     safetyMargin: 0,
     keepHeadChars: 20,
@@ -1233,7 +1230,7 @@ function spyMemory(over: Partial<NonNullable<LoopDeps['memory']>> = {}) {
     summaries: () => [],
     leafBodies: () => new Map(),
     hotLeaves: 2,
-    demoteBatch: 10,
+    hotTokens: 1800,
     withTurns: (messages) => messages.map((message, i) => ({ message, turnId: i, stepId: i })),
     applyMerges: () => new Set<number>(),
     recordRegions: (sizes, budget, real) => regions.push({ sizes, budget, real }),
@@ -1410,8 +1407,10 @@ describe('上下文卸载', () => {
     expect(picked).toEqual([...picked].sort((a, b) => a - b)) // 连续递增
   })
 
-  it('卸载后的消息带着归档路径进请求', async () => {
-    // 端到端：路径要从 store 一路传到模型看到的那份 messages 里
+  it('卸载后的消息以极简存根进请求（2026-12-12 起不挂归档路径）', async () => {
+    // 端到端：存根要从 store 一路传到模型看到的那份 messages 里。占位是
+    // 极简 `# [已卸载]`——路径不再写进存根（模型抄错存根会把路径拼进命令
+    // 污染执行），指路交给摘要行的「详情：」
     const m = spyMemory()
     const h = await drive({
       // 共 1100 > 预算 900（窗口 1000 - maxTokens 100 - margin 0）
@@ -1421,7 +1420,8 @@ describe('上下文卸载', () => {
     })
 
     expect(m.unloadedCount()).toBeGreaterThan(0)
-    expect(JSON.stringify(h.sent[0]?.messages)).toContain('.simple-code/memory/turns/')
+    expect(JSON.stringify(h.sent[0]?.messages)).toContain('# [已卸载]')
+    expect(JSON.stringify(h.sent[0]?.messages)).not.toContain('完整内容见')
   })
 
   it('**卸载只判冷不激活摘要**——卸载和进场两个开关解绑', async () => {
@@ -1455,11 +1455,10 @@ describe('上下文卸载', () => {
     expect(m.activated).toEqual([]) // 但一二级解绑后不再当场激活
   })
 
-  it('**存根区外的段摘要才进场，区内的不动**（compaction-v2 位置制）', async () => {
+  it('**保底区外的段摘要立即进场——ready 了就不等（2026-12-12 无缓冲带）**', async () => {
     // 三条存根消息各占一个 step（夹具里一轮一步，turn/step 同号 0/1/2）+ user（3，floor 只圈它）。
-    // stubSteps=2：区里装 step 2、step 1，step 0 在区外——coversFrom 0 的
-    // 摘要进场，1、2 的不进。跨界的（covers 1..2）也不进——半存根半摘要
-    // 没有意义
+    // 保底区外 = step 0..2 全部——ready 摘要立即进场。旧机制（stubSteps=2）
+    // 下 step 1、2 被缓冲带挡住；缓冲带取消后 coversFrom 0、1、1..2 三段全进
     const summaries = [
       {
         id: 11,
@@ -1491,8 +1490,6 @@ describe('上下文卸载', () => {
     ] as unknown as ReturnType<ReturnType<typeof spyMemory>['memory']['summaries']>
     const m = spyMemory({
       ...COMPACTION_POINT,
-      stubTokens: 1e9, // token 界不设限，只让 step 数界起作用
-      stubSteps: 2,
       summaries: () => summaries,
       activateSummary: (stepId) => {
         m.activated.push(stepId) // override 掉 spy 默认实现后得自己记
@@ -1512,19 +1509,18 @@ describe('上下文卸载', () => {
       rounds: [says('好的')],
       kickSummary: () => kicks.push(1),
     })
-    // 区外的（turn 0）进场；区内的（turn 1）和跨界的（covers 1..2）不动
-    expect(m.activated).toEqual([0])
-    expect(kicks).toEqual([]) // 区内段不需要自己的 L0，不催
+    // 出保底线的三段全进（coversFrom 各为 0、1、1）
+    expect(m.activated).toEqual([0, 1, 1])
+    expect(kicks).toEqual([]) // 保底区外全被盖住，不催
   })
 
   it('**区外段没有摘要盖住时催摘要（kickSummary）**', async () => {
-    // 存根区外的段在等自己的 L0——连续使用中 idle 摘要跟不上，
+    // 保底区外的段在等自己的 L0——连续使用中 idle 摘要跟不上，
     // 主动催一次（不阻塞本轮）
     const m = spyMemory({
       ...COMPACTION_POINT,
-      stubTokens: 1e9,
-      // 区里只装得下 1 轮（默认 withTurns：一条消息一轮）：stubby(0) 在区外
-      stubSteps: 1,
+      // 默认 withTurns（一条消息一轮一步）、floor 只圈最后的 user：
+      // stubby(0)/stubby(1) 都在保底区外
       summaries: () => [],
     })
     const kicks: number[] = []
@@ -1537,115 +1533,8 @@ describe('上下文卸载', () => {
     expect(kicks.length).toBeGreaterThan(0)
   })
 
-  it('**token 界先到也收口**（两界先到先停的另一条腿）', async () => {
-    // stubSteps 放开，只让 token 界起作用：界 = 一条存根的 1.5 倍——
-    // 区里装得下一条、装不下两条。stubby(2) 在区里，stubby(0)/stubby(1) 在区外
-    const oneStub = estimateMessageTokens(stubby(0).parts)
-    const summaries = [
-      {
-        id: 11,
-        level: 0,
-        coversFrom: 0,
-        coversTo: 0,
-        status: 'ready',
-        inContext: false,
-        supersededBy: null,
-      },
-      {
-        id: 12,
-        level: 0,
-        coversFrom: 1,
-        coversTo: 1,
-        status: 'ready',
-        inContext: false,
-        supersededBy: null,
-      },
-      {
-        id: 13,
-        level: 0,
-        coversFrom: 2,
-        coversTo: 2,
-        status: 'ready',
-        inContext: false,
-        supersededBy: null,
-      },
-    ] as unknown as ReturnType<ReturnType<typeof spyMemory>['memory']['summaries']>
+  it('**前缀不变式：没触发压缩点，ready 摘要也不进场**（进场只搭压缩点的车）', async () => {
     const m = spyMemory({
-      ...COMPACTION_POINT,
-      stubTokens: Math.ceil(oneStub * 1.5),
-      stubSteps: 1e9,
-      summaries: () => summaries,
-      activateSummary: (stepId) => {
-        m.activated.push(stepId)
-        return true
-      },
-    })
-    await drive({
-      messages: [stubby(0), stubby(1), stubby(2), bulky('user', 10)],
-      memory: m.memory,
-      rounds: [says('好的')],
-    })
-    // 越界那条（stubby(1)）自己算区外——off-by-one 会把它留在区里
-    expect(m.activated).toEqual([0, 1])
-  })
-
-  it('**存根区 token 界按 usage 校准**：界配 3 条存根，系数 2 → 估算尺子上 1.5 条（2026-09-29）', async () => {
-    // 与上一条同一份数据。界 = 3 条存根：按估算三条全装得下，一条都不进场；
-    // 真实是估算的 2 倍 → 界缩成 1.5 条 → 结果与上一条相同。系数没接进
-    // activateByZone 的话这里是 []
-    const oneStub = estimateMessageTokens(stubby(0).parts)
-    const summaries = [
-      {
-        id: 11,
-        level: 0,
-        coversFrom: 0,
-        coversTo: 0,
-        status: 'ready',
-        inContext: false,
-        supersededBy: null,
-      },
-      {
-        id: 12,
-        level: 0,
-        coversFrom: 1,
-        coversTo: 1,
-        status: 'ready',
-        inContext: false,
-        supersededBy: null,
-      },
-      {
-        id: 13,
-        level: 0,
-        coversFrom: 2,
-        coversTo: 2,
-        status: 'ready',
-        inContext: false,
-        supersededBy: null,
-      },
-    ] as unknown as ReturnType<ReturnType<typeof spyMemory>['memory']['summaries']>
-    const m = spyMemory({
-      ...COMPACTION_POINT,
-      stubTokens: oneStub * 3,
-      stubSteps: 1e9,
-      tokenRatio: () => 2,
-      summaries: () => summaries,
-      activateSummary: (stepId) => {
-        m.activated.push(stepId)
-        return true
-      },
-    })
-    await drive({
-      messages: [stubby(0), stubby(1), stubby(2), bulky('user', 10)],
-      memory: m.memory,
-      rounds: [says('好的')],
-    })
-    expect(m.activated).toEqual([0, 1])
-  })
-
-  it('**前缀不变式：没触发压缩点，存根超线也不进场**（进场只搭压缩点的车）', async () => {
-    const m = spyMemory({
-      stubTokens: 1,
-      stubSteps: 1e9,
       summaries: () =>
         [
           {
@@ -1689,19 +1578,17 @@ describe('上下文卸载', () => {
     expect(applied).toBe(1)
   })
 
-  it('**纯文本段（裁不动、无存根）出存根区也进场**——否则原文一直全文在场', async () => {
+  it('**纯文本段（裁不动、无存根）出保底区也进场**——否则原文一直全文在场', async () => {
     // 位置制判据只看「段在哪」，不看「有没有存根形态」：纯文本段裁不动，
-    // 出了存根区照样该被摘要顶替——否则它的原文永远全文在场，token 一点
-    // 不降。stubSteps=1 + 默认 withTurns（一条消息一轮一步）：text(0) 出区，
-    // text(1) 是区里那一步
+    // 出了保底区照样该被摘要顶替——否则它的原文永远全文在场，token 一点
+    // 不降。默认 withTurns（一条消息一轮一步）：floor 只圈最后的问，
+    // text(0)/text(1) 都出区
     const text = (i: number): Message => ({
       role: i % 2 ? 'assistant' : 'user',
       parts: [{ type: 'text', text: `第${i}段较长的纯文本内容。${'补'.repeat(200)}` }],
     })
     const m = spyMemory({
       ...COMPACTION_POINT,
-      stubTokens: 1e9,
-      stubSteps: 1,
       summaries: () =>
         [
           {
@@ -2284,14 +2171,14 @@ describe('上下文预算：真实 usage + 新增估算', () => {
       rounds: [says('好的')],
     })
 
-    // 归档路径由 store 按下标发回来（spyMemory 的 unload），下标即 step
     const output = h.ctx.messages[2]?.parts[0]
     const input = h.ctx.messages[1]?.parts[0]
-    expect(output?.type === 'tool_result' && output.output).toContain('turn-2.jsonl')
+    expect(output?.type === 'tool_result' && output.output.endsWith('# [已卸载]')).toBe(true)
     // 输入也要裁：`cat > x <<EOF ...500 行... EOF` 这种命令比多数输出都大（§9.4）
-    expect(input?.type === 'tool_call' && (input.input as { command: string }).command).toContain(
-      'turn-1.jsonl',
-    )
+    expect(
+      input?.type === 'tool_call' &&
+        (input.input as { command: string }).command.endsWith('# [已卸载]'),
+    ).toBe(true)
 
     // **对话文本一个字不动**（§11.4）。原来这条注释写的是「把『裁工具』和
     // unloadMessage 的『全都裁』区分开」——那两个函数已经合成一个了，现在
@@ -2790,6 +2677,31 @@ describe('四个区的记账（提案 §13）', () => {
     })
 
     expect(m.regions.map((r) => r.real)).toEqual([60, null])
+  })
+
+  it('服务端多轮（serverRounds）的累加 usage 不写 real——面板退回估算、tokenRatio 不动', async () => {
+    // 2026-12-15 某真库实测：网关服务端跑 4 轮报 535k、估算 125k；写进 real
+    // 后面板按 real/est 放大 4.26 倍显示 215%，tokenRatio 被夹到 2 把保底区减半。
+    // 与 lastUsage / usage_baseline 同口径：多轮当没拿到，real=null
+    const m = spyMemory()
+    const multi: Usage = {
+      ...usage(),
+      inputTokens: 16118,
+      cacheReadInputTokens: 518912,
+      serverRounds: 4,
+    }
+    const single: Usage = { ...usage(), inputTokens: 3, cacheReadInputTokens: 50 }
+    await drive({
+      messages: [{ role: 'user', parts: [{ type: 'text', text: '跑一下' }] }],
+      memory: m.memory,
+      rounds: [
+        calls('t1').map((e) => (e.type === 'finish' ? { ...e, usage: multi } : e)),
+        says('跑完了').map((e) => (e.type === 'finish' ? { ...e, usage: single } : e)),
+      ],
+    })
+
+    // 第一发多轮 → null；第二发单轮 → 3+50=53（对照组：正常 usage 照记）
+    expect(m.regions.map((r) => r.real)).toEqual([null, 53])
   })
 
   it('**卸载之后那一行的 ③ 才有数**——记的是真发出去的那份，不是内存历史', async () => {

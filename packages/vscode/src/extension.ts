@@ -27,7 +27,6 @@ const BINS = [
   'APPLY_PATCH',
   'MEMORY',
   'NOTE',
-  'EVENT',
   'SKILL',
   'LSP',
   'IMAGEGEN',
@@ -114,6 +113,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     models: (req) => panel.taskModels(req),
     send: (req) => Promise.resolve(panel.taskSend(req)),
     sendList: (req) => Promise.resolve(panel.taskSendList(req)),
+    close: (req) => panel.taskClose(req),
     wake: (req) => panel.wake(req),
   })
   // 通讯网关（im-gateway.md §5.3）：手机飞书遥控。enabled 默认关——启用 =

@@ -65,18 +65,26 @@ export function ContextPanel({
         )}
         {/* 总览堆叠条：各区按**真实比例**依次排开，剩下露出的底色就是空闲。
             旧版每行一根 `min(pct,8)*4` 的短条是错的——70% 的空闲和 8.5%
-            的未卸载画出来一样长，看图得到的结论是反的。空闲不进堆叠
+            的一段对话画出来一样长，看图得到的结论是反的。空闲不进堆叠
             （它就是轨道本身），所以这里过滤掉 */}
         <div className="ctx-stack">
           {rowsOf(info)
             .filter((r) => r.label !== '空闲')
             .map((r) => (
-              <span key={r.label} style={{ width: `${r.pct}%`, background: r.color }} />
+              <span
+                key={r.label}
+                style={{ width: `${r.pct}%`, background: r.color }}
+                title={`${r.label}：${fmtTok(r.tokens)}${r.title ? `（${r.title}）` : ''}`}
+              />
             ))}
         </div>
         <div className="ctx-list">
           {rowsOf(info).map((r) => (
-            <div className="ctx-row" key={r.label}>
+            <div
+              className="ctx-row"
+              key={r.label}
+              {...(r.title !== undefined ? { 'data-tip': r.title } : {})}
+            >
               <i className="ctx-dot" style={{ background: r.color }} />
               <span className="ctx-label">{r.label}</span>
               <span className="ctx-num">{fmtTok(r.tokens)}</span>
@@ -126,8 +134,8 @@ export function ContextPanel({
               onClick={() => onToggleSummary(!summaryInContext)}
               title={
                 summaryInContext
-                  ? '标准装配（摘要在场）。开启精简后只保常驻区 + 保底区 + 当前轮：摘要、存根都不进上下文，压缩=硬切（库与 recall 不变）；下一轮生效'
-                  : '精简中：只保常驻区 + 保底区 + 当前轮。关闭回到标准装配（摘要索引区 + 存根区进场）；下一轮生效'
+                  ? '标准装配（摘要与动态索引在场）。开启精简后只保常驻区（内建段 + AGENTS.md）+ 保底区 + 当前轮：动态索引、摘要、存根都不进上下文，压缩=硬切（库与 recall 不变）；下一轮生效'
+                  : '精简中：只保常驻区（内建段 + AGENTS.md）+ 保底区 + 当前轮，动态索引、摘要、存根不进上下文。关闭回到标准装配（摘要与动态索引进场）；下一轮生效'
               }
             >
               精简上下文：{summaryInContext ? '关' : '开'}
@@ -170,40 +178,74 @@ type Row = {
   tokens: number
   pct: number
   pctText: string
+  /** 悬浮明细（合并行的拆分，如冷/温/热）。undefined 时 React 不渲染该属性 */
+  title?: string | undefined
   /** 色点/堆叠段的颜色。**全部走 VS Code 图表色变量**，换主题自动跟随
    *  （style.ts 顶部的硬规则）；回落色只在变量缺失时生效 */
   color: string
 }
 
+/** 7 行大白话（2026-12-12 拍板）：摘要三层并成「历史摘要」、原文并成
+ *  「可压缩对话」，拆分走悬浮明细（data-tip，2026-12-15 起不再用原生 title）。底层 8 个区（RegionSizes /
+ *  regions.jsonl / CLI /context）一个不动，校准与守恒照旧在 8 区上做 */
 function rowsOf(info: RegionsInfo): Row[] {
   const w = info.contextWindow
-  const row = (label: string, tokens: number, color: string): Row => ({
+  const row = (label: string, tokens: number, color: string, title?: string): Row => ({
     label,
     tokens,
     pct: (tokens / w) * 100,
     pctText: `${((tokens / w) * 100).toFixed(1)}%`,
     color,
+    title,
   })
   const used = usedOf(info)
   const idle = Math.max(w - used, 0)
   return [
-    row('system+tools', info.overhead, 'var(--vscode-descriptionForeground, #8a8a8a)'),
-    row('冷区', info.cold, 'var(--vscode-charts-blue, #3794ff)'),
-    row('温区', info.warm, 'var(--vscode-charts-purple, #b180d7)'),
-    row('热区', info.hot, 'var(--vscode-charts-orange, #d18616)'),
-    row('已卸载', info.stub, 'var(--vscode-charts-yellow, #cca700)'),
-    row('未卸载', info.live, 'var(--vscode-charts-green, #89d185)'),
-    // 不可卸与未卸载同属「原文」，配同族色：绿混蓝得青，既区分又不割裂。
-    // 直接用 charts-foreground 会撞上 system+tools 的灰（实测近白）
-    row('不可卸', info.floor, 'var(--ctx-teal)'),
+    row(
+      '系统与工具',
+      info.overhead,
+      'var(--vscode-descriptionForeground, #8a8a8a)',
+      overheadTip(info),
+    ),
+    // 动态记忆索引：常驻区唯一自动增长的大块，与灰色的「系统与工具」
+    // 明显区分（靛蓝），不撞其余行色
+    row('动态索引', info.dynIndex, 'var(--ctx-indigo)'),
+    // 冷/温/热三层摘要并成一行（2026-12-12 精简），拆分走悬浮明细
+    row(
+      '历史摘要',
+      info.cold + info.warm + info.hot,
+      'var(--vscode-charts-blue, #3794ff)',
+      `冷 ${fmtTok(info.cold)} · 温 ${fmtTok(info.warm)} · 热 ${fmtTok(info.hot)}`,
+    ),
+    // 原文与存根并成一行，拆分走悬浮明细（存根 = 卸载后的一行占位）
+    row(
+      '可压缩对话',
+      info.live + info.stub,
+      'var(--vscode-charts-green, #89d185)',
+      `原文 ${fmtTok(info.live)} · 存根 ${fmtTok(info.stub)}`,
+    ),
+    // 保底原文与可压缩对话同属「原文」，配同族色：绿混蓝得青，既区分
+    // 又不割裂。直接用 charts-foreground 会撞「系统与工具」的灰（实测近白）
+    row('保底原文', info.floor, 'var(--ctx-teal)', '最近几轮原文，压缩时保留'),
     // 输出预留用粉而不是正红：红在这套 UI 里是「停止/报警」，预留是常态
     row('输出预留', info.maxTokens, 'var(--ctx-pink)'),
     row('空闲', idle, 'var(--ctx-idle)'),
   ]
 }
 
+/** 「系统与工具」的悬浮明细：overhead 拆成 内建 / 工具 / 两份 AGENTS.md。
+ *  overhead 含三者之和；老 regions.jsonl 行（2026-12-15 前）没有明细字段，
+ *  桥接给 0 —— 此时不渲染悬浮，别把「没记」显示成 0 */
+function overheadTip(info: RegionsInfo): string | undefined {
+  const agents = info.userAgents + info.projectAgents
+  if (info.tools === 0 && agents === 0) return undefined
+  const base = Math.max(info.overhead - info.tools - agents, 0)
+  return `内建 ${fmtTok(base)} · 工具 ${fmtTok(info.tools)} · AGENTS.md ${fmtTok(agents)}（用户 ${fmtTok(info.userAgents)} · 项目 ${fmtTok(info.projectAgents)}）`
+}
+
 const usedOf = (info: RegionsInfo): number =>
   info.overhead +
+  info.dynIndex +
   info.cold +
   info.warm +
   info.hot +
@@ -212,7 +254,19 @@ const usedOf = (info: RegionsInfo): number =>
   info.live +
   info.maxTokens
 
-const REGION_KEYS = ['overhead', 'cold', 'warm', 'hot', 'stub', 'floor', 'live'] as const
+const REGION_KEYS = [
+  'overhead',
+  'dynIndex',
+  'cold',
+  'warm',
+  'hot',
+  'stub',
+  'floor',
+  'live',
+] as const
+/** overhead 的拆分子项（RegionsInfo 字段，不是独立区）：calibrate 跟着
+ *  overhead 一起缩，不进 estimateOf 求和（它们已经含在 overhead 里） */
+const DETAIL_KEYS = ['userAgents', 'projectAgents', 'tools'] as const
 const estimateOf = (info: RegionsInfo): number =>
   REGION_KEYS.reduce((sum, key) => sum + info[key], 0)
 
@@ -227,6 +281,7 @@ export function calibrate(info: RegionsInfo): RegionsInfo {
   const k = info.real / est
   const out = { ...info }
   for (const key of REGION_KEYS) out[key] = info[key] * k
+  for (const key of DETAIL_KEYS) out[key] = info[key] * k
   return out
 }
 

@@ -93,22 +93,42 @@ const hhmm = (t: number): string => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+const mmddhhmm = (t: number): string => {
+  const d = new Date(t)
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hhmm(t)}`
+}
+
 export const ASSISTANT_TAG = '〔assistant〕'
 
 // 同批按 create_time 正序（本人与他人混排，判断「谁回了谁」靠时间线）
 const byTime = (a: LedgerEntry, b: LedgerEntry): number => a.create_time - b.create_time
 
 const lineOf = (e: LedgerEntry): string => {
-  const where = e.chat_type === 'group' ? e.chat_name : `私聊 ${e.chat_name}`
+  const where = e.chat_type === 'group' ? `群「${e.chat_name}」` : `私聊「${e.chat_name}」`
+  // 私聊的 chat_name 就是对方名字，发送人是对方时不再重复写一遍
+  const sender = e.chat_type !== 'group' && e.sender === e.chat_name ? '对方' : e.sender
   const img =
     e.msg_type === 'image' ? `（message_id ${e.message_id}，要看图按角色段说明下载转述）` : ''
-  return `- ${where} ${e.sender} ${hhmm(e.create_time)}：${e.content.slice(0, CONTENT_MAX)}${img}`
+  const file =
+    e.msg_type === 'file' ? `（message_id ${e.message_id}，要读文件按角色段说明下载）` : ''
+  const cut = e.content.length > CONTENT_MAX
+  const body = (cut ? `${e.content.slice(0, CONTENT_MAX)}…（已截断）` : e.content)
+    .split('\n')
+    .map((line, i) => (i === 0 ? line : `  ${line}`))
+    .join('\n')
+  return `- ${where} | ${sender} | ${mmddhhmm(e.create_time)} | ${body}${img}${file}`
 }
 
 /** 12-07 拍板：助手完成推送选择性——只有需要用户回复的轮才推手机，网关
- *  pushItems 按回答末尾是否精确带〔待回复〕判定，约定行每个 turn 模板都带 */
-const REPLY_TAG_RULE =
-  '\n本轮有需要用户回复的消息时，回答的最后一行单独写〔待回复〕（就这四个字加括号）；没有就不写，别的一律不带。'
+ *  pushItems 按回答末尾是否精确带〔待回复〕判定，约定行随每个 turn 模板与
+ *  〔任务结果〕回执（gateway-xtask.ts deliverOne）带——回执轮输入此前不带，
+ *  12-09~11 回执轮 19 个只标 2 个（12-11 用户拍板补上）。
+ *  12-08 收紧：需要回复也不等于立刻推——先消化（拉文档/派任务），消化完
+ *  带结论和建议回复草稿的那轮才推（t22219 目标形态）。13:57 反例：模型
+ *  把「派了任务+建议先回稳住话」当成结论已备违规标记，本轮派了任务
+ *  改为绝对禁标（回执轮再标） */
+export const REPLY_TAG_RULE =
+  '\n〔待回复〕判定（从严）：只有本轮结束时，需要用户回复的消息已经可以一次答完——排查结论在手、建议回复草稿直接可发、没有任何你派出的任务还在等回执——才在回答的最后一行单独写〔待回复〕（就这四个字加括号）。凡本轮派出了任务的：绝对不写，回执到达的那轮带结论再写；也不要建议用户先回「在查了」之类的稳住话，他等结论一次回完。纯知会、背景、不需要用户回复的永远不写。'
 
 export function pollTurn(entries: LedgerEntry[]): string {
   const shown = [...entries].sort(byTime).slice(0, POLL_TURN_MAX)
@@ -224,15 +244,19 @@ export const parseMessages = (
 
 const PROJECTS_MD = `# 项目档案
 
-判定消息归属的第一依据（「王总」→ 哪个项目）。初次由你填写，之后助手自己滚雪球。
-每项目一节，三五行：路径、做什么、相关人员、当前目标。
+个人助手的工作全景快照：记录你负责/参与的项目、当前进展与关键对接人。
+本文件只保留**当前现状**；已结束的排查流水账与阶段总结沉进 note，不在这里堆积。
+
+用户身份：（首次由助手从飞书消息确认，写明飞书账号名与真名/常用称呼）
 
 ## 示例（换成你的项目，没有就删）
 
-- 路径：~/Code/xxx-backend
-- 做什么：……
-- 相关人员：王总（催进度）、小马（后端）
-- 当前目标：v1.x 上线
+- 做什么：一句话说明产品/业务定位
+- 我的角色：负责什么 / 决策边界
+- 当前进展：（标注更新日期）正在推进的目标与最近里程碑
+- 阻塞与待办：未闭环事项、已对外承诺的事项与时间点
+- 核心对接人：姓名（角色/协作接口，详细见对应 person-<名> / <名>-profile note）
+- 群/归属线索：常讨论该项目的飞书群名或关键词（供消息分诊用）
 `
 
 const README_MD = `# 个人助手
@@ -241,9 +265,10 @@ const README_MD = `# 个人助手
 开工时消化成「你需要知道的 N 件事」推到手机，回复永远由你自己发。
 
 - \`inbox.jsonl\` —— 消息台账，网关自动写入（message_id、发送人、内容、状态）
-- \`projects.md\` —— 项目档案，判定消息归属的依据；你初次填，助手滚雪球
+- \`projects.md\` —— 项目全景活快照（做什么/角色/进展/阻塞/对接人/归属线索）；你初次填，助手反思时滚雪球
 - \`AGENTS.md\` —— 可选：你的个性化偏好（照常生效）
 - \`.simple-code/\` —— 助手自己的记忆库（会话、notes）
+- \`.simple-code/notes/\` —— 人物协作档案（person-<名>），自动进动态记忆索引；记忆面板点「反思」或台账累积后自动整理项目全景与人物档案
 
 配置在 \`~/.simple-code/assistant/config.json\`（enabled、hours、groupWhitelist），
 改完重启网关生效。开关与时段：关 = 完全不跑；时段外 = 只记台账，开工一起消化。

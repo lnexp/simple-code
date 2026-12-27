@@ -92,13 +92,17 @@ export async function ensureShims(
   const binDir = options.binDir ?? join(homedir(), '.simple-code', 'bin')
   const nodeBin = options.nodeBin ?? (await resolveNodeBin())
   mkdirSync(binDir, { recursive: true })
-  // 只清理 SC 自己生成的退役 shim，不碰用户的同名脚本或旧安装目录。
-  const retired = join(binDir, 'sc-lesson')
-  try {
-    const text = readFileSync(retired, 'utf8')
-    if (text.includes('# SimpleCode 自动生成') && text.includes('lesson.js')) rmSync(retired)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  // 退役的 shim：只清 SC 自己生成的（自动生成标记 + 指向已死产物），不碰
+  // 用户的同名脚本或旧安装目录。lesson/event 都已下线（event 2026-12-08）
+  for (const name of ['sc-lesson', 'sc-event']) {
+    const retired = join(binDir, name)
+    try {
+      const text = readFileSync(retired, 'utf8')
+      if (text.includes('# SimpleCode 自动生成') && text.includes(`${name.slice(3)}.js`))
+        rmSync(retired)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
   }
   const paths: Record<string, string> = {}
   for (const { name, bin, script } of entries) {

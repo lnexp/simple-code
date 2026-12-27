@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { Effort, ImageInput, ModelRef } from '@simple-code/core'
 import {
   type AgentEvent,
@@ -116,6 +117,10 @@ type TaskDeps = {
   /** 一轮结束（runLoop finally 最后）：排队发送据结局决定发下一条还是暂停
    *  （turn-queue.ts）。主任务那边是 bridge send 的 finally，同一个口径 */
   turnEnded?: (owner: string, end: TurnEnd['end']) => void
+  /** 任务一轮正常结束（done）：带任务名与该轮最后的回答文本。2026-12-08
+   *  event 下线后反思收尾的唯一入口——bridge 只对「反思」任务接线
+   *  （reflect-auto 的 recordReflectFinish），其他消费者将来按需 */
+  taskRoundDone?: (task: string, lastText: string) => void
   /** 任务关闭了（已从 runs 删掉）：它的排队跟着丢 */
   closed?: (owner: string) => void
 }
@@ -250,6 +255,8 @@ export function createTaskCenter(deps: TaskDeps) {
           r.session !== null &&
           (r.session.config.model.capabilities.images || r.session.config.vision !== null),
         contextWindow: r.session?.config.model.contextWindow ?? 0,
+        // 倒计时跟分支走：TTL 是分支模型的属性（没建 session = 不渲染）
+        cacheTtlMs: r.session?.config.model.cacheTtlMs ?? 0,
         attendance: r.attendance,
         // 分支自己的档位：session 的内存 config（setSummaryInContext 改过
         // 或建立时读回过）；没建 session 的看有没有持久化覆盖，都没有跟主任务
@@ -268,6 +275,8 @@ export function createTaskCenter(deps: TaskDeps) {
       ...emptyView(),
       ...r.usage,
       items: [...r.baseItems],
+      // 同 bridge.mirrorView：基线历史不算当前 step
+      stepStart: r.baseItems.length,
       queued: r.queuedTexts.map((text) => ({ kind: 'user', text, interject: true }) as const),
     }
     // pending 用户气泡按进来时的位置插回 replay：本轮第一条在 replay 之前，
@@ -304,6 +313,7 @@ export function createTaskCenter(deps: TaskDeps) {
   /** task_hydrate：items + 底栏两字段（主 hydrate 同款，见 protocol） */
   const hydrateMsg = (r: Run, epoch: number): ToWebview => {
     const view = mirror(r)
+    const anchor = r.session?.lastResponseAt() ?? null
     return {
       type: 'task_hydrate',
       name: r.name,
@@ -312,6 +322,8 @@ export function createTaskCenter(deps: TaskDeps) {
       contextTokens: view.contextTokens,
       ...(view.lastTiming ? { lastTiming: view.lastTiming } : {}),
       ...(view.queued.length > 0 ? { queued: view.queued } : {}),
+      stepStart: view.stepStart,
+      ...(anchor !== null ? { cacheAnchorAt: anchor } : {}),
     }
   }
 
@@ -522,7 +534,12 @@ export function createTaskCenter(deps: TaskDeps) {
       })
       // session 故意不关：空闲摘要还在跑。merge/discard/dispose 时关
       // 放最后：排队的下一条会同步把任务置回 running，收尾要先做完
-      if (r.lastTurn !== undefined) deps.turnEnded?.(r.manifest.owner, r.lastTurn.end)
+      if (r.lastTurn !== undefined) {
+        deps.turnEnded?.(r.manifest.owner, r.lastTurn.end)
+        // 收尾钩子只在轮正常结束时给（done）：被停/出错的轮不算产出——
+        // 与旧口径「失败反思不写收尾 event」同语义
+        if (r.lastTurn.end === 'done') deps.taskRoundDone?.(r.name, r.lastText)
+      }
     }
   }
 
@@ -550,8 +567,7 @@ export function createTaskCenter(deps: TaskDeps) {
         // 分支级历史摘要开关读回：有覆盖才动 config——没覆盖过的任务跟
         // loadConfig 出来的 folder 值（主任务面板上切的就是它）
         const summary = deps.summaryStore?.get(r.manifest.owner)
-        if (summary !== null && summary !== undefined)
-          s.config.config.memory.summaryInContext = summary
+        if (summary !== null && summary !== undefined) s.setSummaryInContext(summary)
         // 上次建立失败留下的 error 态（open 重试成功的路径）清回 idle——
         // 否则会话好了 tab 还挂红点、视图还挂错误条。dispatch 路径此时是
         // running，不动
@@ -1008,7 +1024,7 @@ export function createTaskCenter(deps: TaskDeps) {
     const r = runs.get(name)
     if (!r) return
     deps.summaryStore?.set(r.manifest.owner, value)
-    if (r.session) r.session.config.config.memory.summaryInContext = value
+    if (r.session) r.session.setSummaryInContext(value)
     postTasks()
   }
 
@@ -1051,7 +1067,10 @@ export function createTaskCenter(deps: TaskDeps) {
    * 摘要连续失败 3 次 → 照样收尾 + runlog 记一行。只写自己的行和段表，
    * 不等任何会话静止（task-trunk 规则 8）
    */
-  const close = async (name: string, source: 'ui' | 'reopen' | 'auto'): Promise<TaskOutcome> => {
+  const close = async (
+    name: string,
+    source: 'ui' | 'reopen' | 'auto' | 'agent',
+  ): Promise<TaskOutcome> => {
     const r = runs.get(name)
     if (!r) {
       // 幂等清条：runs 里没有 = 任务实际不存在（已收尾/外部 finalize），
@@ -1107,6 +1126,9 @@ export function createTaskCenter(deps: TaskDeps) {
           debt = session.summaryDebt()
           if (!debt) break
         }
+        // L0 债排空后收口：把任务各段内多条 L0 合成冷区 L1/L2 再合回，避免
+        // 往主任务和主干灌入几十条裸 L0 撑爆温区（2026-12-18）
+        if (!debt) await session.consolidateForClose?.()
       }
       const counts = finalizeTask(deps.folder, r.manifest.owner)
       await closeRun(r)
@@ -1134,6 +1156,68 @@ export function createTaskCenter(deps: TaskDeps) {
       logRun({ ev: 'task_close_fail', folder: deps.folder, task: name, error: String(error) })
       return { ok: false, error: error instanceof Error ? error.message : String(error) }
     }
+  }
+
+  /** task_send --close（2026-12-11 拍板）：派单方关
+   *  自己派出的任务。SC 不做任何自动判断，谁派谁关——判据全过才关；用户发过话
+   *  的归用户管。拒绝记 task_close_reject（短码 reason），成功走 close（source=
+   *  'agent'，task_close 行自然带）。caller = 调用方会话 owner（主任务 ''） */
+  const closeByAgent = async (name: string, caller: string): Promise<TaskOutcome> => {
+    const r = runs.get(name)
+    const reject = (reason: string, error: string): TaskOutcome => {
+      logRun({ ev: 'task_close_reject', folder: deps.folder, task: name, caller, reason })
+      return { ok: false, error }
+    }
+    if (!r) return reject('not_found', '没有这个任务')
+    if (r.manifest.via !== 'agent') return reject('not_agent', '不是你派出的任务（它是用户开的）')
+    if (r.manifest.parent !== caller)
+      return reject('not_parent', '不是你派出的任务（派它的是别的会话）')
+    if (r.manifest.origin !== undefined)
+      return reject('origin', '不是你派出的任务（跨项目派来的，派单方在别的项目）')
+    // r.userTouched 是 manifest.userTouched 的内存镜像（send 时同置、恢复时读回）
+    if (r.userTouched) return reject('user_touched', '用户在这个任务里发过话，归用户管')
+    if (r.status === 'running') return reject('running', '任务正在跑，等它停了再关')
+    if (r.status === 'closing') return reject('closing', '任务正在关闭中')
+    return close(name, 'agent')
+  }
+
+  /** origin 同目录判定（两侧字符串可能差尾斜杠，比对按 resolve） */
+  const isOriginOf = (r: Run, originFolder: string): boolean =>
+    r.manifest.origin !== undefined && resolve(r.manifest.origin.folder) === resolve(originFolder)
+
+  /** 跨项目续派（12-12 拍板）：助手目录经网关给自己的任务发消息——判据只有
+   *  「manifest.origin 同目录」一条（不是自己派的不给插话）。走 send 的
+   *  via='agent' 路：agentTouched 置位，该轮跑完自动经 sendXResult 以状态
+   *  「回复」回传助手主任务，不污染 userTouched */
+  const sendByOrigin = (name: string, text: string, originFolder: string): string | null => {
+    const r = runs.get(name)
+    if (!r) return unknownTask(name)
+    if (!isOriginOf(r, originFolder)) return '不是你派出的跨项目任务'
+    return send(name, text, undefined, 'agent')
+  }
+
+  /** 跨项目关闭（12-12 拍板）：关助手自己派出的跨项目任务。判据与
+   *  closeByAgent 平权，origin 反向匹配；拒绝
+   *  记 task_close_reject（caller = 助手目录） */
+  const closeByOrigin = async (name: string, originFolder: string): Promise<TaskOutcome> => {
+    const r = runs.get(name)
+    const reject = (reason: string, error: string): TaskOutcome => {
+      logRun({
+        ev: 'task_close_reject',
+        folder: deps.folder,
+        task: name,
+        caller: originFolder,
+        reason,
+      })
+      return { ok: false, error }
+    }
+    if (!r) return reject('not_found', '没有这个任务')
+    if (r.manifest.via !== 'agent') return reject('not_agent', '不是你派出的任务（它是用户开的）')
+    if (!isOriginOf(r, originFolder)) return reject('not_origin', '不是你派出的跨项目任务')
+    if (r.userTouched) return reject('user_touched', '用户在这个任务里发过话，归用户管')
+    if (r.status === 'running') return reject('running', '任务正在跑，等它停了再关')
+    if (r.status === 'closing') return reject('closing', '任务正在关闭中')
+    return close(name, 'agent')
   }
 
   const stop = (name: string): boolean => {
@@ -1192,6 +1276,9 @@ export function createTaskCenter(deps: TaskDeps) {
           lastLine: r.lastText.split('\n', 1)[0]?.slice(0, 120) ?? '',
         })),
     close,
+    closeByAgent,
+    sendByOrigin,
+    closeByOrigin,
     stop,
     rename,
     pullSet,

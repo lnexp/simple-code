@@ -219,6 +219,56 @@ describe('规则 3：项目外路径', () => {
   })
 })
 
+describe('rm 硬拒：家目录/根/顶层系统目录（2026-12-16，参照 CC 2.1.347）', () => {
+  const withHome = (cmd: string, envHome: string) =>
+    classify(cmd, ROOT, { ...cfg, env: { HOME: envHome } })
+
+  it('家目录 / 根 / 任意顶层目录 / 整盘通配：直接 deny', () => {
+    denied('rm -rf ~', 'rm 硬拒')
+    denied('rm -rf ~/', '家目录')
+    denied('rm -rf /', '根目录')
+    denied('rm -rf /*', '根目录')
+    denied('rm -rf /etc', '顶层目录')
+    denied('rm -rf /usr/', '顶层目录')
+    denied('rm -rf /System', '顶层目录')
+    denied('rm -rf /Users', '顶层目录')
+    denied('rm -rf /tmp', '顶层目录')
+    denied('rm -rf ~/*', '家目录')
+    denied('rm -r ~', '家目录')
+    denied('rm --recursive --force /', '根目录')
+  })
+  it('cd 后相对路径、..、$HOME 同样命中', () => {
+    denied('cd ~ && rm -rf .', '家目录')
+    denied('cd / && rm -rf .', '根目录')
+    denied('cd /etc && rm -rf .', '顶层目录')
+    denied('rm -rf /etc/..', 'rm 硬拒')
+    denied('rm -rf ~/..', 'rm 硬拒')
+    expect(withHome('rm -rf $HOME', '/Users/dev/home').kind).toBe('deny')
+    expect(withHome('rm -rf ${HOME}/', '/Users/dev/home').kind).toBe('deny')
+  })
+  it('包装前缀与绝对路径形态照拦', () => {
+    denied('timeout 5 rm -rf ~', '家目录')
+    denied('nohup rm -rf /etc', '顶层目录')
+    denied('env FOO=1 rm -rf /', '根目录')
+    denied('command rm -rf /usr', '顶层目录')
+    denied('ls | xargs rm -rf /var', '顶层目录')
+    denied('/bin/rm -rf ~', '家目录')
+  })
+  it('只拒家/根/顶层本身：子目录照旧 ask/allow，批键也罩不住', () => {
+    blocked('rm -rf /tmp/x', '项目外')
+    blocked('rm -rf /etc/nginx/old.conf', '项目外')
+    expect(classify('rm -rf ~/Documents', ROOT, cfg).kind).toBe('ask')
+    allow('rm -rf build')
+    allow('rm src/a.ts')
+    // 硬拒在路径判定之前：alwaysPaths 批过目录也不放
+    expect(classify('rm -rf /etc', ROOT, { ...cfg, alwaysPaths: ['/etc'] }).kind).toBe('deny')
+  })
+  it('算不出的不误拒（cwd 未知 / 变量）', () => {
+    expect(classify('cd $UNKNOWN && rm -rf .', ROOT, cfg).kind).toBe('allow')
+    expect(classify('rm -rf $UNKNOWN_DIR', ROOT, cfg).kind).not.toBe('deny')
+  })
+})
+
 describe('规则 4：项目内隐藏路径', () => {
   it('判定表', () => {
     allow('cat .env')

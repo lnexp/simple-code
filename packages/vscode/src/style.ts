@@ -913,6 +913,21 @@ ${WRAP_INDENT}
 }
 /* svg 的 block 去掉行内基线下沉，不然 flex 居中会偏几 px（同 send-btn） */
 .usage-ring { display: block; flex: none; }
+/* 「缓存 N 分」倒计时（12-11 冻结例外）：只显示不可点，所以是 span 不是
+   button——button 会进焦点链、可被 Enter 触发，点了没反应就是误导。
+   当晚改紧凑式（方案 B）：去掉「缓存」二字只剩小图标 + N分、挪到上下文
+   按钮之后；图标 13px 比邻居（16px）小一号、左边距 0 不占胶囊宽度，
+   过期灰显用主题变量不写死色 */
+.bar .usage-cache {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 7px 2px 0;
+  border-radius: 11px;
+  color: var(--vscode-descriptionForeground);
+  font: inherit; font-size: 0.85em; font-variant-numeric: tabular-nums;
+  flex: none; white-space: nowrap;
+}
+.bar .usage-cache .codicon { font-size: 13px; }
+.bar .usage-cache.expired { color: var(--vscode-disabledForeground); }
 /* 底栏「当前文件」按钮（2026-11-10 方案 1，currentFile.tsx）：形状同上下文/
    记忆胶囊，但**可收缩**——文件名省略号让位给右侧控件；耗时统计比它先让
    （.usage 的 flex-shrink）。≤634px 只留图标，悬停看全名。图标字号与间距
@@ -955,11 +970,14 @@ ${WRAP_INDENT}
 .ctx-panel {
   /* 空闲区的灰：堆叠条的轨道底色，也是列表里「空闲」那行的色点 */
   --ctx-idle: color-mix(in srgb, var(--vscode-foreground) 22%, transparent);
-  /* charts 变量只有 6 个彩色（红蓝黄橙绿紫），而分区有 8 个。缺的两个
-     由混色补：青 = 绿+蓝（和「未卸载」同族，表示都是原文），
-     粉 = 紫+红（避开正红的「报警」语义） */
+  /* charts 变量只有 6 个彩色（红蓝黄橙绿紫）。面板 7 行里蓝（历史摘要）、
+     绿（可压缩对话）用原色，缺的三个由混色补：
+     青 = 绿+蓝（「保底原文」与「可压缩对话」同属原文，同族但区分），
+     粉 = 紫+红（「输出预留」——避开正红的「报警」语义），
+     靛蓝 = 蓝+紫（「动态索引」——与灰的「系统与工具」、各原色都不撞） */
   --ctx-teal: color-mix(in srgb, var(--vscode-charts-green, #89d185) 55%, var(--vscode-charts-blue, #3794ff));
   --ctx-pink: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 55%, var(--vscode-charts-red, #f14c4c));
+  --ctx-indigo: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 55%, var(--vscode-charts-purple, #b180d7));
 }
 .ctx-head { margin-bottom: 12px; }
 .ctx-title { font-size: 0.95em; font-weight: 600; letter-spacing: 0.02em; }
@@ -985,11 +1003,31 @@ ${WRAP_INDENT}
 /* 行高 25px + hover 底色：和底栏控件同一套反馈语言（扁平 + hover） */
 .ctx-row {
   display: flex; align-items: center; gap: 8px;
+  position: relative;
   height: 25px; padding: 0 4px;
   border-radius: ${RADIUS.sm};
   font-size: 0.86em;
 }
 .ctx-row:hover { background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent); }
+/* 行明细走 hover 浮层（2026-12-15：原生 title 延迟长、看不出来）。有明细的
+   行标签带虚下划线 + help 光标，提示可以悬停；浮层即时出现、不占版式 */
+.ctx-row[data-tip] .ctx-label {
+  cursor: help;
+  text-decoration: underline dotted color-mix(in srgb, var(--vscode-foreground) 35%, transparent);
+  text-underline-offset: 3px;
+}
+.ctx-row[data-tip]:hover::after {
+  content: attr(data-tip);
+  position: absolute; left: 4px; right: 4px; top: calc(100% + 2px); z-index: 3;
+  padding: 4px 8px;
+  border: 1px solid var(--vscode-editorHoverWidget-border, color-mix(in srgb, var(--vscode-foreground) 20%, transparent));
+  border-radius: ${RADIUS.sm};
+  background: var(--vscode-editorHoverWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  font-size: 0.92em; line-height: 1.5;
+  white-space: normal; pointer-events: none;
+}
 .ctx-dot { width: 7px; height: 7px; border-radius: 2px; flex: none; }
 /* 标签占住中间的伸缩位，把数字列推到右边（2026-09-30 范围列删除前由它占） */
 .ctx-label { flex: 1; white-space: nowrap; }
@@ -1035,6 +1073,8 @@ ${WRAP_INDENT}
   font-size: 0.8em; margin-top: 3px; white-space: pre-line;
   color: var(--vscode-descriptionForeground);
 }
+/* 记忆面板索引水位：已超限（下轮自动反思）时的告警色 */
+.ctx-hint-warn { color: var(--vscode-editorWarning-foreground, #cca700); }
 /* 点开的原图。data URL 本来就带 mime，浏览器自己渲染；这里只管居中和关闭 */
 .lightbox {
   position: fixed; inset: 0; z-index: 100;
@@ -1517,6 +1557,15 @@ code a[data-open-path]:hover {
 .side-row .hint { margin-top: 3px; font-size: 11.5px;
   color: var(--vscode-descriptionForeground); }
 .side-lab { margin-bottom: 3px; font-size: 12px; }
+/* 个人助手分区（12-07）：时段两个短输入横排；工作日勾选排一行 */
+.hm { display: flex; align-items: center; gap: 6px; }
+.hm input { width: 76px; }
+.day-row { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+.day-row .check { margin: 0; }
+/* 群列表可能上百行（178 群实测），限高滚动 */
+.group-list { max-height: 240px; overflow: auto; padding: 12px 14px;
+  border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent); }
+.group-list .check { margin: 0 0 6px; }
 .foot { margin-top: 28px; font-size: 11.5px; color: var(--vscode-descriptionForeground); }
 .foot p { margin: 0 0 4px; }
 /* 列表形态左右两栏（2026-11-17 用户：「左侧是可点击的列表」「不管宽窄一律左右

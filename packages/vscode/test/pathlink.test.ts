@@ -10,14 +10,14 @@ const tokens = (s: string) =>
 describe('findPathTokens 识别口径', () => {
   it('中文文件名链接化（2026-09-11 实案：other-project 的讨论稿点不开）', () => {
     expect(
-      hits('详见 /Users/dev/Documents/workspace/other-project/检索优化方案_讨论稿.md（约 253 行）'),
-    ).toEqual(['/Users/dev/Documents/workspace/other-project/检索优化方案_讨论稿.md'])
+      hits('详见 /Users/dev/Documents/workspace/other-project/示例方案_讨论稿.md（约 253 行）'),
+    ).toEqual(['/Users/dev/Documents/workspace/other-project/示例方案_讨论稿.md'])
     expect(hits('见 docs/设计文档/初稿.md 一段')).toEqual(['docs/设计文档/初稿.md'])
   })
 
-  it('~ 起点识别（2026-12-02 实案：~/Code/.../某智能检索-Agent链路说明.md 点不开）', () => {
-    expect(hits('看下 ~/Code/proj-a/docs/某智能检索-Agent链路说明-20261202.md')).toEqual([
-      '~/Code/proj-a/docs/某智能检索-Agent链路说明-20261202.md',
+  it('~ 起点识别（2026-12-02 实案：~/Code/.../示例文档-Agent链路说明.md 点不开）', () => {
+    expect(hits('看下 ~/Code/proj-a/docs/示例文档-Agent链路说明-20261202.md')).toEqual([
+      '~/Code/proj-a/docs/示例文档-Agent链路说明-20261202.md',
     ])
     // ~ 后必须紧跟 /：npm semver（~1.2.3）与裸 ~ 不中
     expect(hits('依赖 ~1.2.3 的包')).toEqual([])
@@ -53,14 +53,14 @@ describe('findPathTokens 识别口径', () => {
     expect(hits('image/png 这种 MIME 不中')).toEqual([])
     expect(hits('版本 1.2.3 不中')).toEqual([])
     // 无尾斜杠的目录与 and/or 之类分不开，不认
-    expect(hits('在 .simple-code/tmp/poc-group-1202/docx-i18n 下')).toEqual([])
+    expect(hits('在 .simple-code/tmp/poc-group-demo/docx-i18n 下')).toEqual([])
     expect(hits('看 /Users/x/foo/bar 这个')).toEqual([])
   })
 
   it('尾斜杠目录整条链接（2026-12-02：点开交系统文件管理器）', () => {
     // 用户实案：产物目录相对路径、带点的首段
-    expect(hits('产物在 .simple-code/tmp/poc-group-1202/docx-i18n/ 下')).toEqual([
-      '.simple-code/tmp/poc-group-1202/docx-i18n/',
+    expect(hits('产物在 .simple-code/tmp/poc-group-demo/docx-i18n/ 下')).toEqual([
+      '.simple-code/tmp/poc-group-demo/docx-i18n/',
     ])
     expect(hits('见 /Users/dev/Code/proj-a/docs/）')).toEqual(['/Users/dev/Code/proj-a/docs/'])
     expect(hits('下载在 ~/Downloads/ 里')).toEqual(['~/Downloads/'])
@@ -179,14 +179,14 @@ describe('linkifyDom（markdown 管线用）', () => {
   it('目录链接：行内 code 里相对目录、pre 里只认绝对目录', () => {
     const root = document.createElement('div')
     root.innerHTML =
-      '<p>产物 <code>.simple-code/tmp/poc-group-1202/docx-i18n/</code></p>' +
+      '<p>产物 <code>.simple-code/tmp/poc-group-demo/docx-i18n/</code></p>' +
       '<pre>ls /Users/dev/Code/demo/\ncd src/utils/</pre>'
     linkifyDom(root)
     const open = (sel: string) =>
       Array.from(root.querySelectorAll(`${sel} a[data-open-path]`)).map((a) =>
         a.getAttribute('data-open-path'),
       )
-    expect(open('code')).toEqual(['.simple-code/tmp/poc-group-1202/docx-i18n/'])
+    expect(open('code')).toEqual(['.simple-code/tmp/poc-group-demo/docx-i18n/'])
     // pre 里 src/utils/ 是相对形态，误报面大——与文件规则一致不认
     expect(open('pre')).toEqual(['/Users/dev/Code/demo/'])
   })

@@ -7,7 +7,12 @@ import type { Summary } from '../src/loop/assemble.ts'
 import {
   buildMergeRequest,
   buildSummaryRequest,
+  indexMembers,
+  pickFragmentGroup,
+  pickLayerFragmentGroup,
   pickMergeGroup,
+  pickParkCandidate,
+  pickStrandedL0Group,
   renderMergeInput,
 } from '../src/loop/summarize.ts'
 import { MEMORY_RELATIVE, openStore, type Store } from '../src/session/store.ts'
@@ -45,6 +50,7 @@ describe('挑合并组', () => {
     supersededBy: over.supersededBy ?? null,
     head: over.head ?? null,
     archivePath: over.archivePath ?? null,
+    ...(over.parked === true ? { parked: true } : {}),
   })
 
   it('同层攒够 mergeFactor 条、连续、都生效 → 返回这组', () => {
@@ -316,6 +322,210 @@ describe('挑合并组', () => {
   })
 })
 
+describe('碎片兜底：段内合并与孤条停车', () => {
+  const s = (over: Partial<Summary> = {}): Summary => ({
+    owner: over.owner ?? null,
+    id: over.id ?? 1,
+    level: over.level ?? 0,
+    name: over.name ?? '',
+    coversFrom: over.coversFrom ?? 1,
+    coversTo: over.coversTo ?? 1,
+    text: over.text ?? '某轮做了什么',
+    status: over.status ?? 'ready',
+    inContext: over.inContext ?? true,
+    supersededBy: over.supersededBy ?? null,
+    head: over.head ?? null,
+    archivePath: over.archivePath ?? null,
+    ...(over.parked === true ? { parked: true } : {}),
+  })
+  /** covers 差 >1 就当成有内容的缝（同一次组内相差 1 是连续） */
+  const contentGap = (from: number, to: number): boolean => to - from > 1
+
+  it('碎片段整段合：被缝切开的两段 3 条 → 合最老那段，段长 2..factor-1 全吃', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2 }),
+      s({ id: 3, coversFrom: 3, coversTo: 3 }),
+      s({ id: 4, coversFrom: 5, coversTo: 5 }),
+      s({ id: 5, coversFrom: 6, coversTo: 6 }),
+      s({ id: 6, coversFrom: 7, coversTo: 7 }),
+    ]
+    const group = pickFragmentGroup(items, 10, contentGap)
+    expect(group?.members.map((m) => m.id)).toEqual([1, 2, 3])
+    expect(group?.level).toBe(0)
+    expect(pickParkCandidate(items, contentGap)).toBeNull()
+  })
+
+  it('按层碎片：同层被层间交错切成 2..factor-1 段 → 整段合最老那段', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2 }),
+      s({ id: 3, coversFrom: 3, coversTo: 3 }),
+      s({ id: 4, level: 2, coversFrom: 4, coversTo: 4 }),
+      s({ id: 5, coversFrom: 5, coversTo: 5 }),
+      s({ id: 6, coversFrom: 6, coversTo: 6 }),
+    ]
+    // 混层是一整条 6 连段（≥ factor=5）：混层碎片组不认它是碎片
+    expect(pickFragmentGroup(items, 5, () => false)).toBeNull()
+    const group = pickLayerFragmentGroup(items, 5, () => false)
+    expect(group?.level).toBe(0)
+    expect(group?.members.map((m) => m.id)).toEqual([1, 2, 3])
+  })
+
+  it('按层碎片：不吃保护区里的段、层内段长 ≥ factor 跳过', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2 }),
+      s({ id: 3, coversFrom: 3, coversTo: 3 }),
+      s({ id: 4, level: 2, coversFrom: 4, coversTo: 4 }),
+      s({ id: 5, coversFrom: 5, coversTo: 5 }),
+      s({ id: 6, coversFrom: 6, coversTo: 6 }),
+    ]
+    expect(
+      pickLayerFragmentGroup(items, 5, () => false, {
+        protectIds: new Set([1, 2, 3]),
+      })?.members.map((m) => m.id),
+    ).toEqual([5, 6])
+    // factor=3：5..6 这条 2 段是碎片，但 1..3 满 3 条是正常组（轮不到这里）
+    expect(pickLayerFragmentGroup(items.slice(0, 3), 3, () => false)).toBeNull()
+  })
+
+  it('**一个连续段不是碎片**：正常攒组不提前合、也不停车', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2 }),
+      s({ id: 3, coversFrom: 3, coversTo: 3 }),
+    ]
+    expect(pickFragmentGroup(items, 10, () => false)).toBeNull()
+    expect(pickParkCandidate(items, () => false)).toBeNull()
+    expect(pickMergeGroup(items, 10, () => false)).toBeNull()
+    expect(pickStrandedL0Group(items, 5, () => false)).toBeNull()
+  })
+
+  it('预算内夹心老 L0：先同层收连续 ≥2 条夹心段，绝不动尾部正常攒批的 L0', () => {
+    // 复刻某真库 trunk：L36 | L0×3 | L5 | L0×2 | L8 | L0×4(尾部正常攒批)
+    const items = [
+      s({ id: 1, level: 36, coversFrom: 1, coversTo: 10 }),
+      s({ id: 2, level: 0, coversFrom: 11, coversTo: 11 }),
+      s({ id: 3, level: 0, coversFrom: 12, coversTo: 12 }),
+      s({ id: 4, level: 0, coversFrom: 13, coversTo: 13 }),
+      s({ id: 5, level: 5, coversFrom: 14, coversTo: 20 }),
+      s({ id: 6, level: 0, coversFrom: 21, coversTo: 21 }),
+      s({ id: 7, level: 0, coversFrom: 22, coversTo: 22 }),
+      s({ id: 8, level: 8, coversFrom: 23, coversTo: 30 }),
+      s({ id: 9, level: 0, coversFrom: 31, coversTo: 31 }),
+      s({ id: 10, level: 0, coversFrom: 32, coversTo: 32 }),
+      s({ id: 11, level: 0, coversFrom: 33, coversTo: 33 }),
+      s({ id: 12, level: 0, coversFrom: 34, coversTo: 34 }),
+    ]
+    // 第一段 2..4（夹在 L36 与 L5 间）被挑出，不吃尾部 9..12
+    const g1 = pickStrandedL0Group(items, 5, () => false)
+    expect(g1?.level).toBe(0)
+    expect(g1?.members.map((m) => m.id)).toEqual([2, 3, 4])
+    // 把 2..4 和 6..7 保护住时，尾部 9..12 后面没有冷节点 → 返回 null
+    expect(
+      pickStrandedL0Group(items, 5, () => false, { protectIds: new Set([2, 3, 4, 6, 7]) }),
+    ).toBeNull()
+  })
+
+  it('预算内单条孤立夹心 L0：并入相邻冷节点；前邻有内容缝退后邻，两头有缝返回 null', () => {
+    // 复刻某真库 main：L39 | L0(id=2) | L8
+    const items = [
+      s({ id: 1, level: 39, coversFrom: 1, coversTo: 10 }),
+      s({ id: 2, level: 0, coversFrom: 20, coversTo: 22 }),
+      s({ id: 3, level: 8, coversFrom: 30, coversTo: 40 }),
+    ]
+    // 两侧都无内容缝 → 优先并入更早的冷节点 L39
+    const gPrev = pickStrandedL0Group(items, 5, () => false)
+    expect(gPrev?.level).toBe(39)
+    expect(gPrev?.members.map((m) => m.id)).toEqual([1, 2])
+    // 前侧 (10,20) 有内容缝 → 改并入后侧 L8
+    const gNext = pickStrandedL0Group(items, 5, (from, to) => from === 10 && to === 20)
+    expect(gNext?.level).toBe(8)
+    expect(gNext?.members.map((m) => m.id)).toEqual([2, 3])
+    // 两侧都有内容缝 → 严守不跨缝，返回 null
+    expect(pickStrandedL0Group(items, 5, () => true)).toBeNull()
+    // 保护区内的不碰
+    expect(pickStrandedL0Group(items, 5, () => false, { protectIds: new Set([2]) })).toBeNull()
+  })
+
+  it('纯死缝可跨 → 仍是一段，不触发碎片兜底', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 5, coversTo: 5 }),
+    ]
+    expect(pickFragmentGroup(items, 10, () => false)).toBeNull()
+  })
+
+  it('混层短段没有被夹住节点不合并：阻止旧链 + 新 L1 滚雪球', () => {
+    // 12-22 某真库实测：budget 压缩后 [L5, L1]→L6→[L6, L1]→L7…
+    // 从老到新只降不升是正常金字塔在攒，不能当碎片一路吞下去
+    const items = [
+      s({ id: 1, level: 6, coversFrom: 1, coversTo: 20 }),
+      s({ id: 2, level: 1, coversFrom: 21, coversTo: 30 }),
+      s({ id: 3, level: 1, coversFrom: 40, coversTo: 40 }),
+    ]
+    expect(pickFragmentGroup(items, 10, contentGap)).toBeNull()
+    // 段内含被夹住节点（L1 后面还有更高层 L2）仍是真碎片，照常合并
+    const stuck = [
+      s({ id: 1, level: 102, coversFrom: 1, coversTo: 10 }),
+      s({ id: 2, level: 1, coversFrom: 11, coversTo: 11 }),
+      s({ id: 3, level: 2, coversFrom: 12, coversTo: 12 }),
+      s({ id: 4, level: 1, coversFrom: 20, coversTo: 20 }),
+    ]
+    const group = pickFragmentGroup(stuck, 10, contentGap)
+    expect(group?.members.map((m) => m.id)).toEqual([1, 2, 3])
+  })
+
+  it('孤条停车选最老的；段长 ≥ factor 的段不参与段内合并', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2 }),
+      s({ id: 3, coversFrom: 3, coversTo: 3 }),
+      s({ id: 4, coversFrom: 5, coversTo: 5 }),
+      s({ id: 5, coversFrom: 10, coversTo: 10 }),
+    ]
+    // factor=3：1-3 是满 3 条的段（归正常合并/等待），4、5 是孤条碎片
+    expect(pickFragmentGroup(items, 3, contentGap)).toBeNull()
+    expect(pickParkCandidate(items, contentGap)?.id).toBe(4)
+    // 两段都是段长 2、factor=2：正常选组会合，不归碎片兜底
+    expect(pickFragmentGroup(items.slice(0, 2), 2, contentGap)).toBeNull()
+  })
+
+  it('停车行不算成员（indexMembers 排除），也不参与选组/孤条', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2, parked: true }),
+      s({ id: 3, coversFrom: 5, coversTo: 5 }),
+      s({ id: 4, coversFrom: 6, coversTo: 6 }),
+    ]
+    expect(indexMembers(items).map((x) => x.id)).toEqual([1, 3, 4])
+    expect(pickFragmentGroup(items, 10, contentGap)?.members.map((m) => m.id)).toEqual([3, 4])
+  })
+
+  it('不跨 owner：同号连续但分属不同 owner 被切开，不硬合', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2, owner: 'task-x' }),
+    ]
+    expect(pickFragmentGroup(items, 10, () => false)).toBeNull()
+    expect(pickParkCandidate(items, () => false)?.id).toBe(1)
+  })
+
+  it('停车候选按完整时间轴切段：夹在保护区旁的冷节点不算孤条', () => {
+    const items = [
+      s({ id: 1, coversFrom: 1, coversTo: 1 }),
+      s({ id: 2, coversFrom: 2, coversTo: 2 }),
+      s({ id: 3, coversFrom: 3, coversTo: 3 }),
+      s({ id: 4, coversFrom: 4, coversTo: 4 }),
+      s({ id: 5, coversFrom: 5, coversTo: 5 }),
+    ]
+    // 3、5 是保护区；4 夹在两者之间、2 与 4 之间隔保护行 3。
+    // 只按 eligible=[1,2,4] 切会得到孤条 4；按完整时间轴 1..5 是一段，不该停车
+    expect(pickParkCandidate(items, contentGap, { protectIds: new Set([3, 5]) })).toBeNull()
+  })
+})
+
 describe('渲染与请求', () => {
   it('输入带 step 范围和归档路径——上层节点要记住原文去哪找', () => {
     const text = renderMergeInput([
@@ -355,6 +565,40 @@ describe('渲染与请求', () => {
     expect(text).not.toContain('[turn ')
     expect(text).toContain('turn-000003.jsonl')
     expect(text).toContain('改了 a.ts')
+  })
+
+  it('**多行 archivePath 折成首尾——不给合并模型喂全量路径清单**', () => {
+    // 12-12 实测：renderMergeInput 忘了折叠，高层节点（recordMerge 拼接的
+    // 全量成员路径）直接喂给合并模型，单次 merge 输入飙到 301k token、
+    // 占 5 天里 94% 的未命中输入。合并只提炼主题关键词，中间那 98 行
+    // 路径一个都用不上
+    const hundred = Array.from(
+      { length: 100 },
+      (_, i) => `.simple-code/memory/turns/000/turn-${String(i + 1).padStart(6, '0')}.jsonl`,
+    )
+    const text = renderMergeInput([
+      {
+        id: 1,
+        owner: null,
+        level: 10,
+        coversFrom: 1,
+        coversTo: 200,
+        name: '',
+        text: '索引行',
+        status: 'ready',
+        inContext: true,
+        supersededBy: null,
+        head: null,
+        archivePath: hundred.join('\n'),
+      },
+    ])
+    expect(text).toContain(
+      '详情：.simple-code/memory/turns/000/turn-000001.jsonl … .simple-code/memory/turns/000/turn-000100.jsonl（共 100 个）',
+    )
+    // 中间 98 条一条都不进输入——一条就是几十字符，100 条就是几千 token
+    expect(text).not.toContain('turn-000002.jsonl')
+    expect(text).not.toContain('turn-000050.jsonl')
+    expect(text).toContain('索引行')
   })
 
   it('**合并要的是路由行，不是又一层摘要**', () => {
@@ -477,6 +721,58 @@ describe('store：合并落库（只写库）', () => {
     const at = (id: number) => after.find((s) => s.id === id)?.inContext
     expect(at(l1)).toBe(false) // 被罩住的候选根不再保自己
     expect(at(l2)).toBe(true)
+    store.close()
+  })
+})
+
+describe('store：轻量摘要读', () => {
+  it('summariesLite 只带选组列，summariesByIds 只取指定可见行的全文', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    const a = store.addSummary({
+      level: 0,
+      coversFrom: 1,
+      coversTo: 1,
+      name: '标题A',
+      text: '正文A',
+      status: 'ready',
+      inContext: true,
+      supersededBy: null,
+      head: null,
+      archivePath: null,
+    })
+    const b = store.addSummary({
+      level: 1,
+      coversFrom: 1,
+      coversTo: 2,
+      name: '标题B',
+      text: '正文B',
+      status: 'ready',
+      inContext: false,
+      supersededBy: null,
+      head: null,
+      archivePath: null,
+    })
+
+    const lite = store.summariesLite()
+    expect(lite).toHaveLength(2)
+    expect(lite.find((s) => s.id === a)).toEqual({
+      id: a,
+      level: 0,
+      coversFrom: 1,
+      coversTo: 1,
+      status: 'ready',
+      owner: null,
+      inContext: true,
+      supersededBy: null,
+    })
+    expect(lite.find((s) => s.id === b)?.level).toBe(1)
+    expect('text' in lite[0]!).toBe(false)
+
+    expect(store.summariesByIds([b, 999_999])).toEqual([
+      expect.objectContaining({ id: b, text: '正文B', name: '标题B' }),
+    ])
+    expect(store.summariesByIds([])).toEqual([])
     store.close()
   })
 })
@@ -661,6 +957,79 @@ describe('store：生效', () => {
     for (const s of after) {
       expect(reopened.find((x) => x.id === s.id)?.inContext).toBe(s.inContext)
     }
+    store.close()
+  })
+})
+
+describe('store：碎片停车（兜底第二层）', () => {
+  const draft = (
+    over: Partial<Parameters<Store['addSummary']>[0]> = {},
+  ): Parameters<Store['addSummary']>[0] => ({
+    level: 0,
+    coversFrom: 1,
+    coversTo: 1,
+    name: '',
+    text: '摘要文本',
+    status: 'ready',
+    inContext: true,
+    supersededBy: null,
+    head: '开头',
+    archivePath: '.simple-code/turns/turn-000001.jsonl',
+    ...over,
+  })
+
+  it('parkSummary 只置 parked、不动 in_context；applyMerges 才退场并返回覆盖的 step', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    for (let i = 0; i < 3; i++) store.beginStep()
+    const id = store.addSummary(draft({ coversFrom: 1, coversTo: 1, inContext: true }))
+    const keep = store.addSummary(draft({ coversFrom: 2, coversTo: 2, inContext: true }))
+    const raw = new DatabaseSync(join(dir, MEMORY_RELATIVE, 'state.db'))
+    raw.exec(`UPDATE steps SET unloaded = 1 WHERE id = 1`) // 满足 activateSummary 的段头已卸条件
+    raw.close()
+    const before = store.summaryFingerprint()
+
+    expect(store.parkSummary(id)).toBe(true)
+    expect(store.summaryFingerprint()).not.toBe(before)
+    expect(store.parkSummary(id)).toBe(false) // 不能重复停
+    const parkedRow = store.summaries().find((s) => s.id === id)
+    expect(parkedRow?.parked).toBe(true)
+    expect(parkedRow?.inContext).toBe(true) // 只在压缩点退场，空闲阶段不改前缀
+    expect(indexMembers(store.summaries()).map((s) => s.id)).toEqual([keep])
+    expect(store.activateSummary(1)).toBe(true) // 压缩前该行仍在场（in_context=1）；只是不再被新激活
+
+    const dropped = store.applyMerges()
+    expect(dropped).toEqual(new Set([1]))
+    const after = store.summaries().find((s) => s.id === id)
+    expect(after?.parked).toBe(true)
+    expect(after?.inContext).toBe(false)
+    expect(store.summaries().find((s) => s.id === keep)?.inContext).toBe(true)
+    expect(store.activateSummary(1)).toBe(false)
+    expect(store.applyMerges()).toEqual(new Set()) // 退场一次即干净，不会反复返回
+    store.close()
+  })
+
+  it('停掉待生效的父行（成员还挂着 in_context=1）→ apply 收掉整棵子树并返回子 step', async () => {
+    const dir = await workspace()
+    const store = openStore(dir)
+    for (let i = 0; i < 2; i++) store.beginStep()
+    const ids = [1, 2].map((step) =>
+      store.addSummary(draft({ coversFrom: step, coversTo: step, inContext: true })),
+    )
+    const parentId = store.recordMerge(
+      draft({ level: 1, coversFrom: 1, coversTo: 2, inContext: false, text: '待生效父行' }),
+      ids,
+    )
+    expect(indexMembers(store.summaries()).map((s) => s.id)).toEqual([parentId])
+    expect(store.parkSummary(parentId)).toBe(true)
+    expect(indexMembers(store.summaries())).toEqual([])
+
+    expect(store.applyMerges()).toEqual(new Set([1, 2]))
+    const after = store.summaries()
+    const parent = after.find((s) => s.id === parentId)
+    expect(parent?.parked).toBe(true)
+    expect(parent?.inContext).toBe(false)
+    for (const id of ids) expect(after.find((s) => s.id === id)?.inContext).toBe(false)
     store.close()
   })
 })

@@ -112,6 +112,7 @@ const view = (over: Partial<SettingsView> = {}): SettingsView => ({
   visionModel: { provider: 'p', model: 'm2' },
   summaryModel: null,
   recallMode: null,
+  assistant: null,
   providers: [
     {
       name: 'p',
@@ -440,11 +441,15 @@ describe('设置页列表', () => {
     expect((t.el('.trigger.summary-effort') as HTMLButtonElement | null)?.disabled).toBe(true)
   })
 
-  it('recall 开关 → setRecall on（没写 = 默认关，拨一下是开）', () => {
+  it('recall 开关：没写（默认 on）/ on 显示为开、拨一下发 off；off / shadow 显示为关', () => {
     const t = open()
     goSection(t, '记忆线索')
+    expect(t.el('.switch')?.getAttribute('aria-checked')).toBe('true')
     t.click(t.el('.switch'))
-    expect(t.sent().at(-1)).toEqual({ type: 'settings_write', edit: { op: 'setRecall', on: true } })
+    expect(t.sent().at(-1)).toEqual({
+      type: 'settings_write',
+      edit: { op: 'setRecall', on: false },
+    })
     const on = open({ recallMode: 'on' })
     goSection(on, '记忆线索')
     on.click(on.el('.switch'))
@@ -452,6 +457,17 @@ describe('设置页列表', () => {
       type: 'settings_write',
       edit: { op: 'setRecall', on: false },
     })
+    const off = open({ recallMode: 'off' })
+    goSection(off, '记忆线索')
+    expect(off.el('.switch')?.getAttribute('aria-checked')).toBe('false')
+    off.click(off.el('.switch'))
+    expect(off.sent().at(-1)).toEqual({
+      type: 'settings_write',
+      edit: { op: 'setRecall', on: true },
+    })
+    const shadow = open({ recallMode: 'shadow' })
+    goSection(shadow, '记忆线索')
+    expect(shadow.el('.switch')?.getAttribute('aria-checked')).toBe('false')
   })
 
   it('settings.json 按钮 → settings_openFile', () => {
@@ -629,5 +645,153 @@ describe('首开表单（缺配置）', () => {
     t.send({ type: 'settings_result', ok: false, error: '已经存在，不能走首开表单' })
     expect(t.el('.welcome')).not.toBeNull()
     expect(t.host.textContent).toContain('已经存在')
+  })
+})
+
+/** 个人助手分区的表单数据（AssistantFormView 的测试样本） */
+const assistant = (
+  over: Partial<NonNullable<SettingsView['assistant']>> = {},
+): NonNullable<SettingsView['assistant']> => ({
+  path: '/home/u/.simple-code/assistant/config.json',
+  enabled: true,
+  folder: '/Users/u/Code/assistant',
+  hours: { start: '09:00', end: '22:00' },
+  workdays: [1, 2, 3, 4, 5],
+  groupWhitelist: ['oc_existing'],
+  groupMaxMembers: 30,
+  pollMinutes: 5,
+  ...over,
+})
+
+describe('个人助手分区（12-07 表单化）', () => {
+  const open = (over: Partial<SettingsView> = {}): ReturnType<typeof mount> & object => {
+    const t = mount()
+    t.send(state)
+    t.send(folders)
+    t.click(t.el('.folder-gear'))
+    t.send({ type: 'settings_view', view: view(over) })
+    return t
+  }
+  const goSection = (t: ReturnType<typeof open>, label: string): void =>
+    t.click(t.all('.snav-item').find((b) => b.textContent === label))
+
+  /** 开到个人助手分区（view 带 assistant 段） */
+  const openAssistant = (over: Partial<SettingsView> = {}): ReturnType<typeof open> => {
+    const t = open({ assistant: assistant(), ...over })
+    goSection(t, '个人助手')
+    return t
+  }
+
+  it('分区出现在飞书推送之后；view.assistant 为 null 时整项不显示', () => {
+    const t = open({ assistant: assistant() })
+    t.send({ type: 'gateway_push', on: true })
+    expect(t.all('.snav-item').map((b) => b.textContent)).toEqual([
+      '模型',
+      '看图模型',
+      '摘要模型',
+      '记忆线索',
+      '飞书推送',
+      '个人助手',
+    ])
+    // 网关没启用（push null）：紧跟记忆线索
+    const t2 = open({ assistant: assistant() })
+    expect(t2.all('.snav-item').map((b) => b.textContent)).toEqual([
+      '模型',
+      '看图模型',
+      '摘要模型',
+      '记忆线索',
+      '个人助手',
+    ])
+    // 宿主没接 assistantPath（测试宿主）→ 分区不显示
+    const t3 = open()
+    expect(t3.all('.snav-item').map((b) => b.textContent)).not.toContain('个人助手')
+  })
+
+  it('表单默认值来自 view.assistant；改字段点「保存」发 editAssistant 整包字段', () => {
+    const t = openAssistant()
+    expect(t.el('.switch')?.getAttribute('aria-checked')).toBe('true')
+    expect((t.el('input[aria-label="工作目录"]') as HTMLInputElement)?.value).toBe(
+      '/Users/u/Code/assistant',
+    )
+    expect((t.el('input[aria-label="开始时间"]') as HTMLInputElement)?.value).toBe('09:00')
+    expect((t.el('input[aria-label="结束时间"]') as HTMLInputElement)?.value).toBe('22:00')
+    expect((t.el('input[aria-label="大群人数上限"]') as HTMLInputElement)?.value).toBe('30')
+    expect((t.el('input[aria-label="轮询间隔"]') as HTMLInputElement)?.value).toBe('5')
+    // 周一~周五选中，周六周日没选
+    const days = t.all('.day-row .check input') as HTMLInputElement[]
+    expect(days.map((d) => d.checked)).toEqual([true, true, true, true, true, false, false])
+    // 白名单里已有但不属于已知群列表的项照常保留：显示在「当前名单」行
+    expect(t.el('.sbody-in')?.textContent).toContain('oc_existing')
+
+    // 改 folder + 勾上周六 + 关开关 → 保存发整包
+    t.input(t.el('input[aria-label="工作目录"]') as HTMLInputElement, '/Users/u/Code/a2')
+    t.click(days[5])
+    t.click(t.el('.switch') as HTMLElement)
+    t.click(t.all('.btns .btn').find((b) => b.textContent === '保存') as HTMLElement)
+    expect(t.sent().at(-1)).toEqual({
+      type: 'settings_write',
+      edit: {
+        op: 'editAssistant',
+        enabled: false,
+        folder: '/Users/u/Code/a2',
+        hours: { start: '09:00', end: '22:00' },
+        workdays: [1, 2, 3, 4, 5, 6],
+        groupWhitelist: ['oc_existing'],
+        groupMaxMembers: 30,
+        pollMinutes: 5,
+      },
+    })
+  })
+
+  it('保存成功 → 生效提示（换网关进程后生效）；失败 → 顶部错误、无提示', () => {
+    const t = openAssistant()
+    t.click(t.all('.btns .btn').find((b) => b.textContent === '保存') as HTMLElement)
+    t.send({ type: 'settings_result', ok: true, view: view({ assistant: assistant() }) })
+    expect(t.el('.sbody-in')?.textContent).toContain('已保存。助手配置网关启动时读一次')
+    // 再保存失败：提示消失、错误可见
+    t.click(t.all('.btns .btn').find((b) => b.textContent === '保存') as HTMLElement)
+    t.send({ type: 'settings_result', ok: false, error: '工作时段要 HH:MM（24 小时制），如 09:00' })
+    expect(t.el('.sbody-in')?.textContent).not.toContain('已保存。助手配置网关启动时读一次')
+    expect(t.el('.sbody-in .err')?.textContent).toContain('HH:MM')
+  })
+
+  it('群白名单：「加载我的群」发 gateway_chats，结果渲染勾选（名字+id 后 6 位），勾选随保存写入', () => {
+    const t = openAssistant()
+    const btn = t.all('.btn').find((b): b is HTMLButtonElement => b.textContent === '加载我的群')
+    t.click(btn)
+    expect(t.sent().at(-1)).toEqual({ type: 'gateway_chats' })
+    expect(btn?.textContent).toBe('加载中…')
+    t.send({
+      type: 'gateway_chats_result',
+      chats: [
+        { id: 'oc_12345678', name: '示例群' },
+        { id: 'oc_87654321', name: '项目群' },
+      ],
+      error: null,
+    })
+    expect(btn?.textContent).toBe('加载我的群')
+    expect(btn?.disabled).toBe(false)
+    // 名字 + 后 6 位；勾选态与配置里的 groupWhitelist 对齐
+    const labels = t.all('.group-list .check').map((l) => l.textContent)
+    expect(labels).toContain('示例群（345678）')
+    const boxes = t.all('.group-list .check input') as HTMLInputElement[]
+    expect(boxes.map((b) => b.checked)).toEqual([false, false])
+    t.click(boxes[0])
+    t.click(t.all('.btns .btn').find((b) => b.textContent === '保存') as HTMLElement)
+    expect(t.sent().at(-1)).toMatchObject({
+      type: 'settings_write',
+      edit: { op: 'editAssistant', groupWhitelist: ['oc_existing', 'oc_12345678'] },
+    })
+  })
+
+  it('加载失败：错误可见 + 排查提示（安装/登录/路径）', () => {
+    const t = openAssistant()
+    t.click(t.all('.btn').find((b): b is HTMLButtonElement => b.textContent === '加载我的群'))
+    t.send({ type: 'gateway_chats_result', chats: [], error: '网关配置缺 larkCli' })
+    expect(t.el('.sbody-in')?.textContent).toContain('网关配置缺 larkCli')
+    expect(t.el('.sbody-in')?.textContent).toContain('npm i -g @larksuite/cli')
+    // 失败后按钮可再点
+    const btn = t.all('.btn').find((b): b is HTMLButtonElement => b.textContent === '加载我的群')
+    expect(btn?.disabled).toBe(false)
   })
 })

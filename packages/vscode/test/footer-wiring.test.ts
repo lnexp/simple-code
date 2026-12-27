@@ -47,7 +47,17 @@ function mount() {
 
 const state = (
   running: boolean,
-  footer?: { model: string | null; finishedAt: number; elapsedMs: number },
+  footer?: {
+    model: string | null
+    finishedAt: number
+    elapsedMs: number
+    usage?: {
+      inputTokens: number
+      outputTokens: number
+      cacheCreationInputTokens: number
+      cacheReadInputTokens: number
+    } | null
+  },
 ): ToWebview => ({
   type: 'state',
   running,
@@ -93,6 +103,29 @@ const runTurnAfterReopen = (app: ReturnType<typeof mount>): void => {
  * 再写这些测试）就是永远通过，而那不会有人发现
  */
 const hasFooter = (html: string): boolean => html.includes('class="footer"')
+
+/** 一条 step_finish 的 agent 消息（只给用量相关的字段） */
+const stepFinish = (usage: {
+  inputTokens?: number
+  outputTokens?: number
+  cacheCreationInputTokens?: number
+  cacheReadInputTokens?: number
+}): ToWebview => ({
+  type: 'agent',
+  event: {
+    type: 'step_finish',
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+      reasoningTokens: 0,
+      ...usage,
+    },
+    contextTokens: 1,
+  },
+  at: 1,
+})
 
 describe('一轮跑完，页脚要出现', () => {
   it('running true→false 之后页脚带上模型名和复制按钮', () => {
@@ -221,5 +254,90 @@ describe('宿主权威页脚（面板中途重开丢 turnStartedAt 的补法）'
     expect(footers()).toHaveLength(1)
     // 没有耗时段（watch 图标不出现），但页脚本身还在（模型+时刻）
     expect(footers()[0]).toContain('test-model-9')
+  })
+})
+
+describe('页脚的 token 用量与缓存命中率', () => {
+  const footers = (): string[] =>
+    Array.from(document.querySelectorAll('.footer')).map((el) => el.textContent ?? '')
+
+  it('跑完一轮：页脚显示本轮累计用量与缓存命中率', () => {
+    const app = mount()
+    app.send(state(false))
+    app.send(state(true))
+    app.send({ type: 'agent', event: { type: 'text_start' }, at: 1 })
+    app.send({ type: 'agent', event: { type: 'text_delta', text: '答案' }, at: 1 })
+    app.send(stepFinish({ inputTokens: 300, outputTokens: 50, cacheReadInputTokens: 700 }))
+    app.send(
+      stepFinish({
+        inputTokens: 200,
+        outputTokens: 50,
+        cacheCreationInputTokens: 100,
+        cacheReadInputTokens: 700,
+      }),
+    )
+    app.send(state(false))
+    expect(footers()).toHaveLength(1)
+    // 两次合计：全部输入 2000 → ↑2k；输出 100 → ↓100；命中 1400/2000 = 70%
+    expect(footers()[0]).toContain('↑2k ↓100')
+    expect(footers()[0]).toContain('缓存命中 70%')
+  })
+
+  it('渠道没报 usage（全 0）：不显示 0 用量/0%', () => {
+    const app = mount()
+    runTurn(app, true)
+    expect(footers()).toHaveLength(1)
+    expect(footers()[0]).not.toContain('缓存命中')
+    expect(footers()[0]).not.toContain('↑')
+  })
+
+  it('面板中途重开：宿主 footer 带 usage 时补上', () => {
+    const app = mount()
+    app.send(state(true))
+    app.send({ type: 'agent', event: { type: 'text_start' }, at: 1 })
+    app.send({ type: 'agent', event: { type: 'text_delta', text: '答案' }, at: 1 })
+    app.send(
+      state(false, {
+        model: 'p/host-model',
+        finishedAt: 1_700_000_000_000,
+        elapsedMs: 1234,
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 100,
+          cacheCreationInputTokens: 0,
+          cacheReadInputTokens: 3000,
+        },
+      }),
+    )
+    expect(footers()).toHaveLength(1)
+    expect(footers()[0]).toContain('↑4k ↓100')
+    expect(footers()[0]).toContain('缓存命中 75%')
+  })
+
+  it('命中率不四舍五入成 100%：99.7% 显示 99.7%，只有全部命中才 100%', () => {
+    const app = mount()
+    app.send(state(false))
+    app.send(state(true))
+    app.send({ type: 'agent', event: { type: 'text_start' }, at: 1 })
+    app.send({ type: 'agent', event: { type: 'text_delta', text: '答案' }, at: 1 })
+    app.send(
+      stepFinish({
+        inputTokens: 300,
+        outputTokens: 10,
+        cacheReadInputTokens: 99700,
+      }),
+    )
+    app.send(state(false))
+    expect(footers()[0]).toContain('缓存命中 99.7%')
+    expect(footers()[0]).not.toContain('缓存命中 100%')
+
+    const app2 = mount()
+    app2.send(state(false))
+    app2.send(state(true))
+    app2.send({ type: 'agent', event: { type: 'text_start' }, at: 1 })
+    app2.send({ type: 'agent', event: { type: 'text_delta', text: '答案' }, at: 1 })
+    app2.send(stepFinish({ outputTokens: 10, cacheReadInputTokens: 1000 }))
+    app2.send(state(false))
+    expect(footers()[0]).toContain('缓存命中 100%')
   })
 })

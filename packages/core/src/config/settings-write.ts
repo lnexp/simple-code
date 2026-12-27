@@ -2,6 +2,7 @@ import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { applyEdits, modify } from 'jsonc-parser'
 import { PROTOCOL_NAMES } from '../llm/registry.ts'
+import { writeAssistantEdit } from './assistant-form.ts'
 import { SIDE_EFFORTS } from './schema.ts'
 import {
   asObject,
@@ -21,7 +22,18 @@ import { deleteKey, FMT, modelBody, pruneEmpty } from './settings-jsonc.ts'
  */
 
 /** 校验并落一个写操作，返回新视图。失败抛 Error，文案直接给用户看 */
-export async function applySettingsEdit(path: string, edit: SettingsEdit): Promise<SettingsView> {
+export async function applySettingsEdit(
+  path: string,
+  edit: SettingsEdit,
+  assistantPath?: string,
+): Promise<SettingsView> {
+  // 个人助手的写操作落的是另一份文件（assistant/config.json），分流在
+  // 读 settings.json 之前——它不要求 settings.json 存在或可读
+  if (edit.op === 'editAssistant') {
+    if (assistantPath === undefined) throw new Error('宿主没接助手配置路径，改不了个人助手配置')
+    await writeAssistantEdit(assistantPath, edit)
+    return readSettingsView(path, assistantPath)
+  }
   let text: string | null
   try {
     text = await readFile(path, 'utf8')
@@ -72,6 +84,9 @@ export function applyEdit(text: string | null, path: string, edit: SettingsEdit)
       return opSetSide(text, root, edit)
     case 'setRecall':
       return opSetRecall(text, edit)
+    case 'editAssistant':
+      // 写的是另一份文件（assistant/config.json），分流在 applySettingsEdit
+      throw new Error('editAssistant 不写 settings.json')
   }
 }
 
@@ -196,11 +211,9 @@ function opSetSide(
 }
 
 function opSetRecall(text: string, edit: Extract<SettingsEdit, { op: 'setRecall' }>): string {
-  if (!edit.on) {
-    const out = deleteKey(text, ['recall', 'mode'])
-    return pruneEmpty(out, ['recall'])
-  }
-  return applyEdits(text, modify(text, ['recall', 'mode'], 'on', FMT))
+  // 关掉写显式 "off" 而不是删键回默认：默认已是 on（2026-12-09），删键等于
+  // 把开关拨回「开」——用户关掉的动作联想会静默复活
+  return applyEdits(text, modify(text, ['recall', 'mode'], edit.on ? 'on' : 'off', FMT))
 }
 
 // ---------------------------------------------------------------- 字段校验

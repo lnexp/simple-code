@@ -34,7 +34,8 @@
     "test/settings-wiring.test.ts",
     "test/task-rename.test.ts",
     "test/review-compose.test.ts",
-    "test/review-render.test.ts"
+    "test/review-render.test.ts",
+    "test/cache-countdown.test.ts"
   ],
   "$comment": [
     "排除的这些测试要 DOM 类型（toolrow 还要 JSX），而这个 project 没有 DOM lib、",

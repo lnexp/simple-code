@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { ProviderContext } from '../src/llm/protocol.ts'
+import { mergeBody, type ProviderContext } from '../src/llm/protocol.ts'
 import { PROTOCOL_NAMES, resolveProtocol } from '../src/llm/registry.ts'
 import type { Request } from '../src/llm/types.ts'
 
@@ -15,8 +15,13 @@ const request: Request = {
 }
 
 describe('protocol registry', () => {
-  it('三个协议都在表里', () => {
-    expect(PROTOCOL_NAMES).toEqual(['anthropic-messages', 'openai-chat', 'openai-responses'])
+  it('四个协议都在表里', () => {
+    expect(PROTOCOL_NAMES).toEqual([
+      'anthropic-messages',
+      'gemini',
+      'openai-chat',
+      'openai-responses',
+    ])
   })
 
   it('未知协议报错并列出可选值——不猜、不回落默认值', () => {
@@ -52,8 +57,8 @@ describe('protocol registry', () => {
 })
 
 /**
- * 透传要在**三个协议上行为一致**，所以测在这里而不是各自的测试文件里。
- * 单独测一个的话，另外两个漏接了也照样全绿。
+ * 透传要在**四个协议上行为一致**，所以测在这里而不是各自的测试文件里。
+ * 单独测一个的话，其他协议漏接了也照样全绿。
  */
 describe('protocol registry / 模型级 headers 与 extraBody 透传', () => {
   const build = (ctx: Partial<ProviderContext>) =>
@@ -65,7 +70,7 @@ describe('protocol registry / 模型级 headers 与 extraBody 透传', () => {
       }),
     )
 
-  it('三个协议都把 headers / extraBody 原样发出去', () => {
+  it('四个协议都把 headers / extraBody 原样发出去', () => {
     // 对照组：不配的时候这两个字段一个都不该出现，否则下面的断言等于没测
     for (const built of build({})) {
       expect(built.headers['x-route']).toBeUndefined()
@@ -91,9 +96,24 @@ describe('protocol registry / 模型级 headers 与 extraBody 透传', () => {
   it('extraBody 覆盖不了协议自己的字段', () => {
     // stream: false 塞进来的话，流式读取会一直等到空闲超时才报错，
     // 现象像网络问题，极难排查——所以这条必须挡住
-    for (const built of build({ extraBody: { model: 'hijacked', stream: false } })) {
-      expect(built.body).toMatchObject({ model: 'm' })
-      expect((built.body as { stream: unknown }).stream).toBe(true)
+    for (const name of PROTOCOL_NAMES) {
+      const protocol = resolveProtocol(name)
+      const own =
+        name === 'gemini'
+          ? { contents: 'hijacked', generationConfig: { maxOutputTokens: 1 } }
+          : { model: 'hijacked', stream: false }
+      const built = protocol.buildRequest(request, {
+        baseUrl: 'https://x.test',
+        apiKey: 'k',
+        extraBody: own,
+      })
+      if (name === 'gemini') {
+        expect(built.body).toMatchObject({ generationConfig: { maxOutputTokens: 100 } })
+        expect((built.body as { contents: unknown[] }).contents).not.toEqual([])
+      } else {
+        expect(built.body).toMatchObject({ model: 'm' })
+        expect((built.body as { stream: unknown }).stream).toBe(true)
+      }
     }
   })
 
@@ -101,5 +121,33 @@ describe('protocol registry / 模型级 headers 与 extraBody 透传', () => {
     for (const built of build({ headers: { 'x-provider-id': 51 } })) {
       expect(built.headers['x-provider-id']).toBe('51')
     }
+  })
+})
+
+describe('mergeBody', () => {
+  it('同名对象合并一层，子键仍是协议的优先', () => {
+    const merged = mergeBody(
+      { generationConfig: { maxOutputTokens: 1 } },
+      { generationConfig: { temperature: 0.2, maxOutputTokens: 9 } },
+    )
+    expect(merged).toEqual({ generationConfig: { temperature: 0.2, maxOutputTokens: 1 } })
+  })
+
+  it('同名标量协议优先；协议是数组时不合并', () => {
+    expect(mergeBody({ stream: true }, { stream: false })).toEqual({ stream: true })
+    expect(mergeBody({ contents: [{ role: 'user', parts: [] }] }, { contents: { x: 1 } })).toEqual({
+      contents: [{ role: 'user', parts: [] }],
+    })
+  })
+
+  it('只在 extra 里的对象原样带上', () => {
+    const merged = mergeBody(
+      { model: 'm' },
+      { labels: { client: 'antigravity-hub', 'goog-originating-service-id': 'a153' } },
+    )
+    expect(merged).toEqual({
+      model: 'm',
+      labels: { client: 'antigravity-hub', 'goog-originating-service-id': 'a153' },
+    })
   })
 })

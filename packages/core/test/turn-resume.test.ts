@@ -189,7 +189,9 @@ describe('错误轮摘要落库（2026-11-06 三缺口之二）', () => {
     const store = openStore(dir)
     const turn = store.beginTurn({ model: 'p/m', effort: null })
     store.save([user('一')])
-    store.finishTurn(turn, 10, 'error', '上下文前缀在非压缩点被改写：messages 第 38 条起不同')
+    store.finishTurn(turn, 10, 'error', {
+      errorMessage: '上下文前缀在非压缩点被改写：messages 第 38 条起不同',
+    })
     expect(store.lastTurnError()).toEqual({
       message: '上下文前缀在非压缩点被改写：messages 第 38 条起不同',
       endState: 'error',
@@ -281,9 +283,9 @@ describe('turn 续接：store 判据', () => {
 
   it('摘要候选：aborted 的末轮空闲时也不摘；开了下一轮它才成候选', async () => {
     const { store } = await aborted()
-    expect(store.nextSegmentToSummarize(16_000, null)).toBeNull()
+    expect(store.nextSegmentToSummarize(16_000, null, 0)).toBeNull()
     store.finishTurn(store.beginTurn({ model: 'p/m', effort: null }), 1, 'done')
-    expect(store.nextSegmentToSummarize(16_000, null)).not.toBeNull()
+    expect(store.nextSegmentToSummarize(16_000, null, 0)).not.toBeNull()
     store.close()
   })
 

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { logRun } from '@simple-code/core'
+import { readAssistantFolder } from '@simple-code/core/src/session/assistant.ts'
 import * as vscode from 'vscode'
 import type { ChatPanel } from './panel.ts'
 import { startRobotClient } from './robot-client.ts'
@@ -37,7 +38,12 @@ export function startRobot(
   // Remote-SSH：SC 跑在远端，连不到本机的机器人（§5.5）
   if (process.platform !== 'darwin' || vscode.env.remoteName !== undefined)
     return { dispose: () => {} }
-  const feed = createRobotFeed()
+  const feed = createRobotFeed({
+    // 助手目录（readAssistantFolder 同口径）：启动读一次，改助手配置要
+    // reload——与网关同。12-11 用户定桌面机器人与手机推送同一规则：
+    // 助手主任务的 done 只弹末尾带〔待回复〕的（gateway-hub.ts pushItems）
+    assistantFolder: readAssistantFolder(join(homedir(), '.simple-code')),
+  })
   const client = startRobotClient({
     sockPath: join(homedir(), '.simple-code/run/robot.sock'),
     hello: () => ({

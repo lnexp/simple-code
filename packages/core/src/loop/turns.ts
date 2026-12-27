@@ -58,7 +58,7 @@ export function uncoveredRuns(ids: number[], covered: (id: number) => boolean): 
  * 还没结束的 turn 里**现在就能摘**的段；没有返回空数组。「没结束」= 正在跑，
  * 或以 aborted/error 结束、下一次 send 可能续进去。
  *
- * 原来整轮都不当候选。一轮跑一个多小时的话（2026-11-13 真项目 task-ets47u，
+ * 原来整轮都不当候选。一轮跑一个多小时的话（2026-11-13 真项目长任务，
  * 79 分钟 428 步），中途压缩卸下的几百个 step 一条 L0 都没有，存根顶不掉，
  * 一直挂到下一次压缩（那次 51k，设计 16k；note long-turn-l0-lag-stub-pileup）。
  * 现在两头等轮末，中间先摘（用户 2026-11-13 选定）：

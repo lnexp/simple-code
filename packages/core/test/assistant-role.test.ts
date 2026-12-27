@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { Usage } from '../src/llm/types.ts'
 import type { StreamEvent } from '../src/loop/retry.ts'
 import type { LoopDeps } from '../src/loop/run.ts'
+import { estimateTextTokens } from '../src/loop/tokens.ts'
+import { ASSISTANT_ROLE } from '../src/session/assistant.ts'
 import { getSession } from '../src/session/session.ts'
 import type { Tool } from '../src/tools/types.ts'
 
@@ -123,6 +125,13 @@ describe('个人助手角色段条件拼', () => {
     // M2 跨项目查看与派发（personal-assistant-m2.md §3.4）
     expect(s.seen[0]?.system).toContain('--all')
     expect(s.seen[0]?.system).toContain('--folder')
+    // 12-12：--write 执行档与跨项目续派/关闭
+    expect(s.seen[0]?.system).toContain('--write')
+    expect(s.seen[0]?.system).toContain('--close <任务名>')
+    // 12-12：图片/文件按 message_id 与 key 用 lark-cli 下载
+    expect(s.seen[0]?.system).toContain('messages-resources-download')
+    // 12-11：〔任务结果〕回执条也指向〔待回复〕判定（回执轮输入已带规则原文）
+    expect(s.seen[0]?.system).toContain('〔待回复〕判定')
     await s.session.close()
   })
 
@@ -157,5 +166,34 @@ describe('个人助手角色段条件拼', () => {
     await collect(s.session.send('你好'))
     expect(s.seen[0]?.system).not.toContain('个人助手')
     await s.session.close()
+  })
+
+  // 助手 M3（2026-12-12，助手版方案 §5.1）：拟稿读人、活快照、
+  // 证据门槛三条——角色段每轮全价，断言关键词在场即可，正文在
+  // 助手版方案文档锁定
+  it('M3 三条在场：拟稿读人、projects.md 活快照、人物画像证据门槛', async () => {
+    const w = await workspace()
+    await w.setAssistant({ enabled: true, folder: w.dir })
+    const s = await w.open()
+    await collect(s.session.send('你好'))
+    const sys = s.seen[0]?.system ?? ''
+    // 拟稿读人：先读档案再拟稿，不暴露分析痕迹
+    expect(sys).toContain('先查动态记忆索引有无其档案')
+    expect(sys).toContain('person-<名>')
+    expect(sys).toContain('「我在分析你」')
+    // 活快照：只留现状，流水账沉 note
+    expect(sys).toContain('projects.md 只留各项目当前快照')
+    expect(sys).toContain('流水账沉进 note')
+    // 证据门槛：命令词、不臆测、纠偏覆盖
+    expect(sys).toContain('"$SIMPLE_CODE_NOTE" write')
+    expect(sys).toContain('不臆测性格')
+    expect(sys).toContain('用户纠偏直接覆盖旧判断')
+    await s.session.close()
+  })
+
+  // M3 增量预算 ≤250 token（实测 263，超 5%——四节名与命令词的可检索性
+  // 值这个价）；上限给 1400 防将来无限膨胀（M3 前基线 1040）
+  it('ASSISTANT_ROLE 体积受控：≤1400 token', () => {
+    expect(estimateTextTokens(ASSISTANT_ROLE)).toBeLessThan(1400)
   })
 })

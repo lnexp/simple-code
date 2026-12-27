@@ -101,6 +101,9 @@ export function SummarySection({ view, busy, onWrite }: SectionProps) {
 
 /** 「记忆线索」分区：recall 开关 */
 export function RecallSection({ view, busy, onWrite }: SectionProps) {
+  // 没写（null）走默认 on——只有显式 off / shadow 才显示为关（shadow 行为
+  // 同 off，只认 on 才会把存量 shadow 用户看成开着）
+  const recallOn = view.recallMode === null || view.recallMode === 'on'
   return (
     <>
       <div className="sec">记忆线索</div>
@@ -109,17 +112,18 @@ export function RecallSection({ view, busy, onWrite }: SectionProps) {
           <div className="txt">
             <div>记忆线索（recall）</div>
             <div className="hint">
-              每轮按你的话，从笔记、技能、事件里挑相关条目提示给 agent。每轮多一次副模型请求。
+              agent 的命令碰到笔记、技能里点名的文件或程序时，提示一行相关经验。
+              默认开启，纯匹配、零模型成本。
             </div>
           </div>
           <button
             type="button"
             className="switch"
             role="switch"
-            aria-checked={view.recallMode === 'on'}
+            aria-checked={recallOn}
             aria-label="记忆线索"
             disabled={busy}
-            onClick={() => onWrite({ op: 'setRecall', on: view.recallMode !== 'on' })}
+            onClick={() => onWrite({ op: 'setRecall', on: !recallOn })}
           />
         </div>
       </div>

@@ -243,4 +243,39 @@ describe('L0 的描述同样受上限', () => {
     expect(l0.every((s) => s.text.length <= INDEX_LINE_MAX_CHARS)).toBe(true)
     expect(l0.map((s) => s.text)).toContain('改了 a.ts，测试 3 条过')
   })
+
+  it('重写回完整的「名称:/描述:」两行：按摘要格式解析，名称行不进描述、名称补回', async () => {
+    const { dir, globalPath } = await seeded([])
+    const store = openStore(dir)
+    const t = store.beginTurn({ model: 'p/m', effort: null })
+    store.save([
+      {
+        role: 'user',
+        parts: [{ type: 'text', text: `问题${'。要足够长才会去调摘要模型'.repeat(30)}` }],
+      },
+      { role: 'assistant', parts: [{ type: 'text', text: `回答${'。回答也要够长'.repeat(30)}` }] },
+    ])
+    store.finishTurn(t, 1, 'done')
+    store.close()
+
+    // 第一次没给名称、描述超长；重写时模型不听「只重写描述」，回了完整的
+    // 两行格式（12-16 真库 turn 13679 的污染就是这个形状）
+    const first = `描述: ${'做了很多事，'.repeat(120)}`
+    const { fetchImpl } = scriptedFetch([first, '名称: 重写后的标题\n描述: 改了 a.ts，测试 3 条过'])
+    const session = await getSession(dir, {
+      globalPath,
+      env: { TEST_KEY: 'k' },
+      tools: [],
+      fetchImpl,
+      skipLock: true,
+    })
+    for (let i = 0; i < 3; i++) await session.summarizeIdle()
+    await session.close()
+
+    const l0 = liveRows(dir).filter((s) => s.level === 0)
+    const row = l0.find((s) => s.text === '改了 a.ts，测试 3 条过')
+    expect(row).toBeTruthy()
+    expect(l0.some((s) => s.text.startsWith('名称:'))).toBe(false)
+    expect(row?.name).toBe('重写后的标题')
+  })
 })

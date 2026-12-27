@@ -50,10 +50,12 @@ const requestPreferences = strictObject({
  * 放在模型级不放 provider 级：网关的路由参数天然是按模型分的，配在 provider
  * 上的话同一个 provider 下每个模型都得复制一份，改一个漏一个。
  *
- * 值只允许 string / number / boolean：嵌套对象会让「协议自己的字段 vs 用户
- * 塞的字段」谁覆盖谁变得没法解释，而目前没有需要嵌套的真实场景。
+ * 值允许 string / number / boolean，以及一层嵌套对象（Gemini 的 labels 需要）。
+ * 嵌套对象仍只能放标量；请求头只允许标量（会转字符串）。
  */
-const passthrough = z.record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+const scalar = z.union([z.string(), z.number(), z.boolean()])
+const passthrough = z.record(z.string(), scalar)
+const bodyFields = z.record(z.string(), z.union([scalar, z.record(z.string(), scalar)]))
 
 /**
  * 同一个模型的可切换参数预设（t885）。典型用途：网关的同一模型挂多条线路，
@@ -75,7 +77,7 @@ const modelPreset = strictObject({
   claudeAgentSdk: z.boolean().optional(),
   request: requestPreferences.prefault({}),
   headers: passthrough.prefault({}),
-  extraBody: passthrough.prefault({}),
+  extraBody: bodyFields.prefault({}),
 })
 
 const modelSpec = strictObject({
@@ -88,7 +90,7 @@ const modelSpec = strictObject({
   /** 额外请求头。键名大小写不敏感，同名会覆盖协议自己的头 */
   headers: passthrough.prefault({}),
   /** 额外请求体字段。**覆盖不了协议自己的字段**，见 protocol.ts 的 mergeBody */
-  extraBody: passthrough.prefault({}),
+  extraBody: bodyFields.prefault({}),
   /**
    * 可切换的参数预设，键名即界面上显示的名字。空 = 这个模型没有预设，
    * UI 不显示预设下拉（没有的东西不占地方，同 modelRules 的条件拼）。
@@ -148,7 +150,6 @@ export const bashConfig = strictObject({
       'SIMPLE_CODE_APPLY_PATCH',
       'SIMPLE_CODE_MEMORY',
       'SIMPLE_CODE_NOTE',
-      'SIMPLE_CODE_EVENT',
       'SIMPLE_CODE_SKILL',
       // LSP 桥（lsp-bridge.ts）：bin 路径 + 桥端口，缺端口则 bin 报
       // 「无 LSP 桥」回落 grep——两个必须成对，只传路径不传端口是半残
@@ -236,7 +237,8 @@ const loopConfig = strictObject({
 const memoryConfig = strictObject({
   /** 用户级与项目级 AGENTS.md 各自的估算 token 上限，不合并计额。 */
   agentsMaxTokens: z.number().int().positive().default(2048),
-  /** 四类共用估算 token 预算；当前目标完整保留，可借用其他类额度。 */
+  /** 以下两键 2026-12-08 起**已废弃**（动态记忆索引取代 note 常驻预算，
+   *  方案 §8）：接受不再使用——删掉会让存量配置 strict 校验失败 */
   noteBudgetTokens: z.number().int().positive().default(2100),
   noteRatios: strictObject({
     general: z.number().min(0).max(1).default(0.35),
@@ -288,16 +290,10 @@ const memoryConfig = strictObject({
    */
   floorTokens: z.number().int().positive().default(16_000),
   /**
-   * 存根区的 token 上界（compaction-v2 §0.4）。存根区 = 保底区上方
-   * 「已卸成存根、摘要还没进场」的缓冲带，两个上界（这条 + `stubSteps`）
-   * **先到先停**。实测（2026-09-28，方案 C 裁剪后）一个 step ≈ 280 token，
-   * 30 step ≈ 8.4k——常态是 step 界先到，这条只兜「单步特别大」的情况。
-   *
-   * 语义变更（v2）：原来（2026-09-12 水位闸）是「存根段超过这条线才让
-   * 摘要进场」，v2 改成位置制（存根区从保底往上数），这条只剩「缓冲带
-   * 最多多大」一个意思。默认与 `floorTokens` 同量级。
+   * @deprecated 2026-12-12 取消存根缓冲带后已弃用，仅为兼容既有配置文件
+   * 保留（写了不报「未知的配置项」），运行时不再读取。
    */
-  stubTokens: z.number().int().positive().default(16_000),
+  stubTokens: z.number().int().positive().optional(),
   /**
    * 摘要是否进上下文（2026-11-02 拍板，docs/proposals/summary-on-demand.md）。
    * false = 压缩换召回：上下文只剩「未卸载原文 + 常驻结论段」，索引区
@@ -307,17 +303,10 @@ const memoryConfig = strictObject({
    */
   summaryInContext: z.boolean().default(true),
   /**
-   * 存根区的 **step** 数上界（compaction-v2 §0.4）。与 `stubTokens` 先到先停。
-   *
-   * **是 step 不是 turn**（2026-09-28 纠偏，原名 stubTurns）：9-24 用户定的
-   * 是「保底区往上再数 30 个组 tool call」，并明确否决 turn 粒度——一个 turn
-   * 常有 20~50 次工具调用。定稿文档误写成「30 轮」、实现照着数了 turnId，
-   * 30 turn 在重会话里永远到不了，存根区一直由 16k 界撑满（实测 8 轮 17.9k）。
-   *
-   * **位置制，不是年龄制**：从保底往上数实际存在的 step——fork 的预留
-   * 号段缝（跳号空洞）数不进去，这正是弃年龄改位置的原因。
+   * @deprecated 2026-12-12 取消存根缓冲带后已弃用，仅为兼容既有配置文件
+   * 保留（写了不报「未知的配置项」），运行时不再读取。
    */
-  stubSteps: z.number().int().positive().default(30),
+  stubSteps: z.number().int().positive().optional(),
   /**
    * 预算之外再留的 token 数：`预算 = contextWindow - maxTokens - 这个值`。
    *
@@ -330,61 +319,69 @@ const memoryConfig = strictObject({
    * 的常见比例缩到 128k 窗口取整）。真跑下来发现频繁早卸或仍然撞窗口，调这个值。
    */
   reservedTokens: z.number().int().nonnegative().default(2_000),
-  /** 本地 L0 摘要的描述截断长度（session.ts headOf）。卸载的裁剪长度见下面 clip* 三键 */
+  /** 本地 L0 摘要的描述截断长度（session.ts headOf）。卸载的裁剪长度见下面 clip* 键 */
   keepHeadChars: z.number().int().positive().default(300),
   /**
-   * 卸载时命令（tool_call.command）留多少开头 / 输出留多少头和尾
-   * （2026-09-28 用户拍板方案 C）。实测存根区 8 轮 59 条 bash：命令中位数
-   * 318 字、输出 316 字，单条不长、胜在数量（合计 ≈18k token）。
-   *
-   * - 命令 200：39/59 条以 `cd <项目根> && ` 开头（36 字），100 只剩 ~64 字
-   *   有用；desc 说了「干什么」，命令里的「哪个文件哪几行」是回头定位的依据
-   * - 输出头 100 + 尾 100：测试/构建/git 的结论在尾部（`1 failed | 424
-   *   passed`），只留头会裁掉它
-   *
-   * 读回很少：9-21 起 7596 次调用里点名读旧轮次文件的 43 次（0.6%），抽样
-   * 几乎都是排查/修库，不是找回被裁内容——结论已写进不裁的回答正文。
-   * 三档实测省：300/300 ≈6k、200/200 ≈8k、本方案 ≈8k 但保住尾部结论
+   * 卸载时命令（tool_call.command）**首行**的截断上限（2026-12-12 拍板：
+   * 命令只留首行 + 极简占位，输出整块清空——见下面两个弃用键的来历）。
+   * 首行留 `cd <项目根> && <cmd>` 的动词与目标就够模型判断要不要捞全文；
+   * 120 在 36 字的 `cd` 前缀之后还有 ~80 字正文
    */
-  clipCommandChars: z.number().int().positive().default(200),
-  clipOutputHeadChars: z.number().int().positive().default(100),
-  clipOutputTailChars: z.number().int().positive().default(100),
+  clipCommandChars: z.number().int().positive().default(120),
+  /**
+   * @deprecated 2026-12-12 输出改为整块清空后已弃用，仅为兼容既有配置文件
+   * 保留（写了不报「未知的配置项」），运行时不再读取。此前是 9-28 方案 C
+   * 的「输出留头 100 + 尾 100」——真机发现留两头会诱导模型把半截输出当
+   * 完整结论用（尾部留着 `1 failed | 424 passed` 就不重跑测试直接下判断），
+   * 比全清更危险
+   */
+  clipOutputHeadChars: z.number().int().positive().optional(),
+  /**
+   * @deprecated 同上，2026-12-12 输出整块清空后已弃用，仅为兼容旧
+   * settings.json 保留
+   */
+  clipOutputTailChars: z.number().int().positive().optional(),
   /**
    * 工具输入/输出超过这么多字符才裁，**低于就原样留着、一个通知都不加**
-   * （提案 §4.2）。默认 0（2026-09-28 方案 C 由 1000 改）：只要裁完比原文短
-   * 就裁——存根区的量在几百字的短 I/O 上（见 clip* 三键的实测），1000 的
-   * 门槛让它们一条都不裁。
+   * （提案 §4.2）。默认 0（2026-09-28 由 1000 改）：只要裁完比原文短
+   * 就裁——存根的量在几百字的短 I/O 上（实测 8 轮 59 条 bash 的输出中位数
+   * 316 字），1000 的门槛让它们一条都不裁。
    *
    * 原默认 1000 的依据（提案 §8.2）：阈值 1000 命中 474/8038 段（5.9%）、
    * 全语料省 18%。那时存根区不常驻（摘要靠水位闸早进场），短 I/O 留着代价
    * 小；位置制下存根区常驻十几轮，账变了。
    *
-   * **和 clip* 三键是两件事**：这个决定「什么时候动手」，那几个决定
+   * **和 clipCommandChars 是两件事**：这个决定「什么时候动手」，那个决定
    * 「动手后留多少」。两个都得配，因为「多长算长」和「留多少够索引」没有
    * 必然关系。
    */
   clipThresholdChars: z.number().int().nonnegative().default(0),
   /**
-   * 索引区（②，全部生效中的摘要）最多占预算的多少。超了才合并。
+   * 索引区（②，全部生效中的摘要）总预算的比例。总预算 =
+   * `max(输入预算 × indexRatio, indexMinTokens)`。
    *
-   * **这是合并的唯一触发条件。** 原来是「攒够 mergeFactor 条连续同层摘要就
-   * 合」，跟索引区占了多少无关——真库里索引区只用了配额的 2.7%（319/12,000）
-   * 时，25 条写得好好的 L0 叶子已经被折成了一行关键词。折叠是有损的（叶子的
-   * `description` 从 context 里消失，只能照路径去 cat），在还装得下的时候折
-   * 纯亏。
-   *
-   * 5% 的来历是提案 §3.8 实测：1000 turn 规模下树 + 冷热折叠约占预算 4%，
-   * 给 25% 余量。按实测单价（温 73 token/条、热 194）折算约 11,900 token
-   * ≈ 8 条热正文 + 120 条温键 ≈ 87 个 turn 才第一次需要折叠。
-   *
-   * **写成比例不是绝对值**，是 `floorTokens` 那次的教训（§11.6）：绝对值在
-   * 小窗口模型上会静默吞掉整个 context（现在靠保底区与比例取小来防）。
+   * 2026-12-15 拍板 5% → 3%；2026-12-18 实测 3% 压缩过狠、摘要细节损失明显，
+   * 改回 5% 并保留分区预算：238k 预算下配额约 7,140 → 11,900 token，热/温区
+   * 也随预算重配（热 8 条/4200、温 12 条/3000）。
    */
   indexRatio: z.number().positive().max(1).default(0.05),
   /**
-   * 一次合并吃几条。**是扇出，不是触发条件**——什么时候合由 `indexRatio` 决定。
+   * 索引区总预算的绝对下限。小窗口模型按比例可能只剩几百 token，连一次
+   * mergeFactor 合并都装不下；6000 给索引区托底（低于 120k 预算时生效，
+   * 热/温的 token 上限会先截短保护区，不挤占整个索引区）。
+   */
+  indexMinTokens: z.number().int().nonnegative().default(6_000),
+  /**
+   * 一次合并吃几条。**是扇出，不是唯一触发条件**——配额压力由 `indexRatio`
+   * 触发，温区保底之外的 L0 溢出也按它成组归并。
    */
   mergeFactor: z.number().int().min(2).default(10),
+  /**
+   * 温区保底之外的溢出 L0 合并批大小（冷区 L1+ 仍走 `mergeFactor`）。
+   * 实际生效取 `min(mergeFactor, overflowMergeFactor)`：默认 5 把温保底外
+   * 最多挂起的溢出 L0 从 9 条压到 4 条，缩小温区稳态波动（2026-12-18）。
+   */
+  overflowMergeFactor: z.number().int().min(2).default(5),
   summaryModel: sideModelRef.nullable().default(null),
   idleSummarizeDelayMs: z.number().int().nonnegative().default(3_000),
   /**
@@ -407,55 +404,52 @@ const memoryConfig = strictObject({
    */
   segmentTokens: z.number().int().positive().default(16_000),
   /**
-   * 热区留几条摘要展开叶子正文，其余只给键（提案 §4.4 的分辨率梯度）。
+   * 小 turn 攒批的 token 上限。已结束且完全未摘的 turn 不超过这个量时，
+   * 向后攒相邻的同类小 turn，累计到上限或最多 8 轮合成一条 L0——避免
+   * 每轮只有几百 token 的对话也一条一摘、索引被外壳开销吃满。
+   * 超过上限的大 turn 仍按 segmentTokens 单独切段。0 = 关闭攒批。
+   */
+  turnBatchTokens: z.number().int().nonnegative().default(2_000),
+  /**
+   * 热区固定保留最近几条 L0 展开叶子正文，其余只给键。
    *
-   * **从 2 抬到 8。** 原来的 2 依据是 §4.5 的估算「正文约 160 token、键约
-   * 38」——差 4 倍，热区看着很贵。真库量下来（26 条 L0，按 renderSummary
-   * 实际渲染的样子算）是**温 105 / 热 191**，只差 1.8 倍：
-   *
-   * ```
-   * 索引区 11,900（= 预算 × indexRatio）
-   *   热  2 条 + 温 109 条 = 111 段 ≈ 71 个 turn 后才第一次折叠
-   *   热  8 条 + 温  98 条 = 106 段 ≈ 68 个 turn
-   *   热 12 条 + 温  91 条 = 103 段 ≈ 66 个 turn
-   * ```
-   *
-   * 热区从 2 加到 12 只少覆盖 5 个 turn——这个取舍比原来估的平得多，2 条
-   * 属于白省。
-   *
-   * 差在哪：§4.5 那个估算漏了 `开头：`（原话锚点）和标签开销，两样温热都要
-   * 付，摊薄了正文那 121 token 的占比。顺带记一条**不成立的担心**：一度以为
-   * `开头` 会吃掉 200 token（`COMPACT_HEAD_CHARS` 是 300 字符），实测中位
-   * 24 字符、26 条里只有 1 条被截到上限——真实提问就是二三十个字。
-   *
-   * 实际条数在 `hotLeaves` 和 `hotLeaves + demoteBatch - 1` 之间摆动，
-   * 见 `hotSummaryIds`。
+   * 2026-12-15 拍板改成固定条数、去掉成批降级（避免 8～17 摆动）；12-18 改回
+   * 5% 预算后恢复 8 条：实测真实叶子全文约 350–650 token/条，原 1800 上限
+   * 只装得下 2–3 条，故 hotTokens 提到 4200 让热区 8 条基本装得下。
    */
   hotLeaves: z.number().int().nonnegative().default(8),
+  /** 热区 token 阈值：最新 L0 从新到旧取，条数与 token 先到上限者为准 */
+  hotTokens: z.number().int().positive().default(4_200),
   /**
-   * 热区降级一次降几条。
-   *
-   * **必须成批，不能每轮降一个**（§4.7 硬约束一）：③ 按时间排序，降级动的是
-   * 最前面那几条，它后面的 KV 缓存全部失效。每轮降一个 → ③ 每轮都变 → 缓存
-   * 永远只命中到 ②；攒满一批降 → 这一批的轮次里只有一轮付重读。
-   *
-   * 跟 mergeFactor 同为 10（扇出），但**是两个独立的旋钮**：一个管「热区什么
-   * 时候降成键」，一个管「多少个键收成一行内部节点」。同值是巧合不是约束。
+   * 温区保底条数：最新 L0（扣掉热区）里受保护、预算压力下不参与合并的条数。
+   * 溢出的老 L0 才是 L0 合并的原料。
    */
-  demoteBatch: z.number().int().positive().default(10),
+  warmLeaves: z.number().int().nonnegative().default(12),
+  /**
+   * 温区保底 token 阈值：与 warmLeaves 先到上限者为准。12-18 2400 → 3000：
+   * 实测真实键大小差异大，2400 在有的项目只保护得到 6–10 条。
+   */
+  warmTokens: z.number().int().positive().default(3_000),
+  /**
+   * @deprecated 2026-12-15 热区改固定条数后成批降级不再读取，仅为兼容既有配置
+   * 保留（写了不报「未知的配置项」）。
+   */
+  demoteBatch: z.number().int().positive().optional(),
 })
 
 const recallConfig = strictObject({
   /**
-   * off：不算（零开销）。shadow：选择器不发请求、不注入——本产品默认值。
-   * on：选择器（selector.ts）+ 关键词撞摘要（cue.ts）跑满
+   * on（默认，2026-12-09 用户拍板「动作联想默认是开的」）：动作联想
+   * （touch-cue.ts）跑满——2026-12-08 recall 瘦身后这是唯一被动注入通道。
+   * off / shadow：都不算（零开销）——shadow 原是「算+落库不渲染」的观察
+   * 档，瘦身后 touch 只认 on，行为与 off 相同，仅为存量配置 strict 校验保留
    */
-  mode: z.enum(['off', 'shadow', 'on']).default('shadow'),
-  /** 以下三键 2026-10-14 起**已废弃**（n-gram 引擎退役，cue.ts 换芯为
-   *  关键词匹配）：接受不再使用——删掉会让存量配置 strict 校验失败 */
+  mode: z.enum(['off', 'shadow', 'on']).default('on'),
+  /** 以下四键**已废弃**：halfLife/window（2026-10-14 n-gram 引擎退役）、
+   *  topK（2026-12-08 选择器撤）——接受不再使用，删掉会让存量配置 strict
+   *  校验失败 */
   halfLife: z.number().positive().default(10),
   window: z.number().int().positive().default(30),
-  /** 每轮摘要线索行上限（噪声预算）——唯一还在用的 */
   topK: z.number().int().positive().default(2),
   dedupTurns: z.number().int().positive().default(5),
 })
@@ -495,9 +489,9 @@ export const configSchema = strictObject({
     .default([]),
   loop: loopConfig.prefault({}),
   memory: memoryConfig.prefault({}),
-  // recall 线索层（docs/proposals/recall.md）：send 入口算一次 TF-IDF×
-  // 半衰期命中，落 cues 表冻结。mode 三档——off 不算；shadow 算+落库但不
-  // 渲染（上线前的观察日志，直接查 cues 表）；on 落库+装配渲染
+  // recall 被动提示（docs/proposals/recall.md）：mode=on（默认）时动作联想
+  // 跑满，off/shadow 不算——三档语义见 recallConfig。cues 表的 TF-IDF 写入方
+  // 2026-10-14 已退役，历史行只在 on 时渲染
   recall: recallConfig.prefault({}),
 })
 

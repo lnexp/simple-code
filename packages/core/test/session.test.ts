@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,6 +8,7 @@ import type { Request, Usage } from '../src/llm/types.ts'
 import type { StreamEvent } from '../src/loop/retry.ts'
 import type { LoopDeps } from '../src/loop/run.ts'
 import { getSession, type SessionOptions } from '../src/session/session.ts'
+import { openStore } from '../src/session/store.ts'
 import type { Tool } from '../src/tools/types.ts'
 
 const dirs: string[] = []
@@ -320,7 +322,7 @@ describe('AGENTS.md', () => {
     expect(system).toContain('SimpleCode') // 前提：会话真的起来了，不是空串（v2 开场）
   })
 
-  it('notes 的 description 索引进 system，正文不进', async () => {
+  it('动态记忆索引：description 行进 system，正文不进', async () => {
     const system = await systemAfterRound(async (dir) => {
       await mkdir(join(dir, '.simple-code', 'notes'), { recursive: true })
       await writeFile(
@@ -329,7 +331,7 @@ describe('AGENTS.md', () => {
         'utf8',
       )
     })
-    expect(system).toContain('notes 索引')
+    expect(system).toContain('## 动态记忆索引')
     expect(system).toContain('- deny-list — 温区独立配额不做，列表时勿再提')
     expect(system).not.toContain('正文不进索引')
   })
@@ -359,30 +361,113 @@ describe('AGENTS.md', () => {
     expect(system).toContain('与上面的内建段冲突时以内建段为准')
   })
 
-  it('notes 不存在时 system 不带索引段', async () => {
+  it('库空时 system 不带索引段', async () => {
     const system = await systemAfterRound()
-    expect(system).not.toContain('notes 索引')
+    // 段头带 ##；内建规则文字里也提到「动态记忆索引」，不能拿裸词断言
+    expect(system).not.toContain('## 动态记忆索引')
   })
 
-  // 2026-11-13 用户定：词条目录页整页常驻，词条本身不进 note 的 LRU 索引
-  it('wiki 目录页整页进 system（没有普通 note 也进），词条描述不单独进索引', async () => {
+  it('精简上下文（summaryInContext=false）：动态记忆索引不进 system，AGENTS.md 照常进', async () => {
+    const { dir, globalPath } = await workspace()
+    await writeFile(join(dir, 'AGENTS.md'), 'SENTINEL-AGENTS-LEAN', 'utf8')
+    await mkdir(join(dir, '.simple-code', 'notes'), { recursive: true })
+    await writeFile(
+      join(dir, '.simple-code', 'notes', 'lean-note.md'),
+      '---\nname: lean-note\ndescription: 精简下不该出现的条目\n---\n\n# N\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dir, '.simple-code', 'settings.json'),
+      JSON.stringify({ memory: { summaryInContext: false } }),
+      'utf8',
+    )
+    const s = scripted([says('好')])
+    const session = await getSession(dir, {
+      globalPath,
+      env: { TEST_KEY: 'sk-SENTINEL-9f3a' },
+      tools: [fakeTool()],
+      stream: s.stream,
+      skipLock: true,
+    })
+    await collect(session.send('hi'))
+    await session.close()
+    const system = String(s.seen[0]?.system ?? '')
+    expect(system).toContain('SENTINEL-AGENTS-LEAN')
+    expect(system).not.toContain('## 动态记忆索引')
+    expect(system).not.toContain('常驻的只是动态记忆索引')
+    expect(system).not.toContain('lean-note')
+  })
+
+  it('精简上下文切换：setSummaryInContext 下一轮去掉/恢复动态记忆索引', async () => {
+    const { dir, globalPath } = await workspace()
+    await writeFile(join(dir, 'AGENTS.md'), 'SENTINEL-AGENTS-TOGGLE', 'utf8')
+    await mkdir(join(dir, '.simple-code', 'notes'), { recursive: true })
+    await writeFile(
+      join(dir, '.simple-code', 'notes', 'toggle-note.md'),
+      '---\nname: toggle-note\ndescription: 开关用例条目\n---\n\n# T\n',
+      'utf8',
+    )
+    const s = scripted([says('好'), says('好'), says('好')])
+    const session = await getSession(dir, {
+      globalPath,
+      env: { TEST_KEY: 'sk-SENTINEL-9f3a' },
+      tools: [fakeTool()],
+      stream: s.stream,
+      skipLock: true,
+    })
+    await collect(session.send('第一轮'))
+    expect(s.seen[0]?.system).toContain('## 动态记忆索引')
+    session.setSummaryInContext(false)
+    await collect(session.send('第二轮'))
+    expect(s.seen[1]?.system).not.toContain('## 动态记忆索引')
+    expect(s.seen[1]?.system).toContain('SENTINEL-AGENTS-TOGGLE')
+    session.setSummaryInContext(true)
+    await collect(session.send('第三轮'))
+    expect(s.seen[2]?.system).toContain('## 动态记忆索引')
+    await session.close()
+  })
+
+  // 2026-12-08 动态记忆索引：词条列在「## wiki 目录」节（初版收录 name—description）
+  it('wiki 词条进索引的 wiki 目录节（没有普通 note 也建索引）', async () => {
     const system = await systemAfterRound(async (dir) => {
       const wiki = join(dir, '.simple-code', 'notes', 'wiki')
       await mkdir(wiki, { recursive: true })
-      await writeFile(join(wiki, 'index.md'), '## 审批\n- approval — 审批判定（approval.ts）\n')
       await writeFile(
         join(wiki, 'approval.md'),
-        '---\nname: approval\ntype: wiki\ndescription: 词条描述不该进索引\n---\n\n# A',
+        '---\nname: approval\ntype: wiki\ndescription: 审批判定怎么做（approval.ts）\n---\n\n# A',
       )
     })
-    expect(system).toContain('## wiki 词条目录')
-    expect(system).toContain('### 审批\n- approval — 审批判定（approval.ts）')
-    expect(system).not.toContain('词条描述不该进索引')
+    expect(system).toContain('### wiki 目录')
+    expect(system).toContain('- approval — 审批判定怎么做（approval.ts）')
   })
 
-  it('经验沉淀规则：持续工作主动建立 goal，原则先写 candidate', async () => {
+  it('goal/principle 只列目录行：四节正文与判断边界不进常驻区（动态记忆索引）', async () => {
+    const system = await systemAfterRound(async (dir) => {
+      const goal = join(dir, '.simple-code', 'notes', 'goal')
+      await mkdir(goal, { recursive: true })
+      await writeFile(
+        join(goal, 'now.md'),
+        '---\nname: now\ndescription: 目标的一句话\nstatus: active\n---\n\n## 这件事是什么\n四节正文不该常驻\n## 目标\n做\n## 当前范围与边界\n不越权\n## 怎样算达到目标\n有证据',
+        'utf8',
+      )
+      const principle = join(dir, '.simple-code', 'notes', 'principle')
+      await mkdir(principle, { recursive: true })
+      await writeFile(
+        join(principle, 'rule.md'),
+        '---\nname: rule\ndescription: 原则的一句话\nstatus: active\n---\n\n## 判断\n判断正文不常驻\n## 适用边界\n边界正文不常驻\n## 依据\n用户拍板',
+        'utf8',
+      )
+    })
+    expect(system).toContain('- now — 目标的一句话')
+    expect(system).toContain('- rule — 原则的一句话')
+    expect(system).not.toContain('四节正文不该常驻')
+    expect(system).not.toContain('判断正文不常驻')
+    expect(system).not.toContain('边界正文不常驻')
+  })
+
+  it('经验沉淀规则：goal 做哪条 read 哪条，原则先写 candidate', async () => {
     const system = await systemAfterRound()
-    expect(system).toContain('先检查当前项目是否有 current: true 的 goal')
+    expect(system).toContain('做哪条线就 read 哪条')
     expect(system).toContain('跨多个请求继续推进')
     expect(system).toContain('用 NOTE write --type goal 建立')
     expect(system).toContain('一次性任务或目标不清楚时不要创建')
@@ -459,7 +544,6 @@ describe('AGENTS.md', () => {
     const withAll = await systemAfterRound(undefined, {
       SIMPLE_CODE_DOC: '/x/doc.md',
       SIMPLE_CODE_LSP: '/x/lsp.js',
-      SIMPLE_CODE_EVENT: '/x/event.js',
       SIMPLE_CODE_LESSON: '/x/lesson.js',
       SIMPLE_CODE_NOTE: '/x/note.js',
     })
@@ -482,22 +566,6 @@ describe('AGENTS.md', () => {
     expect(none).not.toContain('$SIMPLE_CODE_DOC')
     expect(none).not.toContain('SIMPLE_CODE_LSP')
     expect(none).not.toContain('④事件归档')
-  })
-
-  it('停用事件档案常驻段（2026-12-04）：磁盘有旧档、bin 也注入，system 也不带 event 引导', async () => {
-    const system = await systemAfterRound(
-      async (dir) => {
-        await mkdir(join(dir, '.simple-code/events'), { recursive: true })
-        await writeFile(
-          join(dir, '.simple-code/events/old-campaign.md'),
-          '---\nname: old-campaign\n---\n正文',
-          'utf8',
-        )
-      },
-      { SIMPLE_CODE_EVENT: '/x/event.js' },
-    )
-    expect(system).not.toContain('历史事件档案')
-    expect(system).not.toContain('old-campaign')
   })
 
   it('**对照：AGENTS.md 读不动（是个目录）也不炸**', async () => {
@@ -669,5 +737,91 @@ describe('工作区配置的黑名单', () => {
     expect(session.config.baseUrl).toBe('https://example.invalid')
     expect(session.config.warnings.join('\n')).toContain('baseUrl')
     await session.close()
+  })
+})
+
+describe('轮的累计 token 用量', () => {
+  const withUsage = (over: Partial<Usage>): Usage => ({ ...usage(), ...over })
+
+  it('一轮多次请求的 usage 相加，落盘到 turns（historyPage 带出）', async () => {
+    const first = withUsage({
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheCreationInputTokens: 20,
+      cacheReadInputTokens: 70,
+    })
+    const second = withUsage({ inputTokens: 30, outputTokens: 7, cacheReadInputTokens: 90 })
+    const { session, dir } = await open({
+      rounds: [
+        [
+          { type: 'tool_input_start', id: 't1', name: 'bash' },
+          { type: 'tool_input_end', id: 't1', name: 'bash', input: {} },
+          { type: 'finish', reason: 'tool-calls', usage: first },
+        ],
+        [
+          { type: 'text_start' },
+          { type: 'text_delta', text: '好' },
+          { type: 'text_end' },
+          { type: 'finish', reason: 'stop', usage: second },
+        ],
+      ],
+    })
+    await collect(session.send('跑一下'))
+    await session.close()
+    const store = openStore(dir)
+    const page = store.historyPage(null, 50, [], true)
+    store.close()
+    const rows = page.rows.filter((r) => r.role === 'assistant')
+    expect(rows.at(-1)?.usage).toEqual({
+      inputTokens: 40,
+      outputTokens: 12,
+      cacheCreationInputTokens: 20,
+      cacheReadInputTokens: 160,
+    })
+  })
+
+  it('续接轮：上一轮已落盘的用量与本次新请求相加，不丢上一段', async () => {
+    const prior = withUsage({ inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 300 })
+    const next = withUsage({
+      inputTokens: 20,
+      outputTokens: 5,
+      cacheCreationInputTokens: 40,
+      cacheReadInputTokens: 60,
+    })
+    const { dir, globalPath } = await workspace()
+    // 预先造一个 aborted 的轮（带一段已落盘的用量）：下一次 send 会续进它
+    const seed = openStore(dir)
+    const turn = seed.beginTurn({ model: 'p/m', effort: null })
+    seed.save([
+      { role: 'user', parts: [{ type: 'text', text: '先做一半' }] },
+      { role: 'assistant', parts: [{ type: 'text', text: '半截' }] },
+    ])
+    seed.finishTurn(turn, 100, 'aborted', { usage: prior })
+    seed.close()
+    const s = scripted([
+      [
+        { type: 'text_start' },
+        { type: 'text_delta', text: '好' },
+        { type: 'text_end' },
+        { type: 'finish', reason: 'stop', usage: next },
+      ],
+    ])
+    const session = await getSession(dir, {
+      globalPath,
+      env: { TEST_KEY: 'sk-SENTINEL-9f3a' },
+      tools: [fakeTool()],
+      stream: s.stream,
+      skipLock: true,
+    })
+    await collect(session.send('继续'))
+    await session.close()
+    const check = openStore(dir)
+    expect(check.turnsInfo([turn]).get(turn)?.usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 15,
+      cacheCreationInputTokens: 40,
+      cacheReadInputTokens: 360,
+    })
+    check.close()
   })
 })

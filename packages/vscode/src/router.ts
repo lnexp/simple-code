@@ -1,4 +1,6 @@
 import type {
+  TaskCloseRequest,
+  TaskCloseResponse,
   TaskDispatchRequest,
   TaskDispatchResponse,
   TaskModelsRequest,
@@ -63,6 +65,17 @@ export type Router = {
   /** task_send：root 所在目录发消息 / 列任务（loop-interrupt.md 实现项 2） */
   taskSend: (req: TaskSendRequest) => TaskSendResponse
   taskSendList: (req: TaskSendListRequest) => TaskSendListResponse
+  /** task_send --close：派单方关自己派出的任务 */
+  taskClose: (req: TaskCloseRequest) => Promise<TaskCloseResponse>
+  /** 跨项目续派（12-12 拍板）：folder 定 bridge，任务中心校验 manifest.origin */
+  taskSendByOrigin: (
+    folder: string,
+    task: string,
+    text: string,
+    originFolder: string,
+  ) => string | null
+  /** 跨项目关闭（12-12 拍板）：同上，判据在 tasks.closeByOrigin */
+  taskCloseByOrigin: (folder: string, task: string, originFolder: string) => Promise<string | null>
   /** $SIMPLE_CODE_WAKE：注册闹钟（wake-center 全局，投递按 root 找 bridge） */
   wake: (req: WakeRequest) => WakeResponse
   /** 桌面机器人：各已打开目录的现状（只含建过 bridge 的——没打开过的目录不可能有事） */
@@ -278,6 +291,22 @@ export function createRouter(deps: RouterDeps): Router {
       const b = bridges.get(root)
       if (!b) return { ok: false, error: `本窗口没有打开「${root}」的 SC 会话` }
       return { ok: true, tasks: b.taskSendList() }
+    },
+    taskClose: async ({ root, task, owner }) => {
+      const b = bridges.get(root)
+      if (!b) return { ok: false, error: `本窗口没有打开「${root}」的 SC 会话` }
+      const error = await b.taskCloseFromAgent(task, owner)
+      return error === null ? { ok: true } : { ok: false, error }
+    },
+    taskSendByOrigin: (folder, task, text, originFolder) => {
+      const b = bridges.get(folder)
+      if (!b) return `这个窗口没有打开「${folder}」的 SC 会话`
+      return b.taskSendByOrigin(task, text, originFolder)
+    },
+    taskCloseByOrigin: async (folder, task, originFolder) => {
+      const b = bridges.get(folder)
+      if (!b) return `这个窗口没有打开「${folder}」的 SC 会话`
+      return b.taskCloseByOrigin(task, originFolder)
     },
     wake: (req) => wakeCenter.add(req),
 

@@ -72,6 +72,19 @@ describe('renderer 感知层（着色 + 代码块缓冲）', () => {
     expect(stripped).toBe('```ts\nconst x = 1\n```\n\n')
   })
 
+  it('空推理块（只带签名、无 delta）：不输出空的 [思考] 行', () => {
+    const c = collector()
+    const r = createRenderer(c, { out: true, err: true })
+    r.on(ev({ type: 'reasoning_start' }))
+    r.on(ev({ type: 'reasoning_end' }))
+    r.on(ev({ type: 'text_delta', text: '答案' }))
+    r.on(ev({ type: 'text_end' }))
+    r.done()
+    expect(c.err_()).not.toContain('[思考]')
+    expect(c.err_()).toBe('')
+    expect(c.out_()).toBe('答案\n')
+  })
+
   it('围栏没闭合（模型被截断/忘写）：整块原样放出，一字不丢', () => {
     const c = collector()
     const r = createRenderer(c, { out: true, err: true })
@@ -257,5 +270,86 @@ describe('bash 入参 desc 前置（2026-09-28）', () => {
       }),
     )
     expect(c.out_()).toContain('列目录\x1b[0m \x1b[90m·\x1b[0m ls')
+  })
+})
+
+describe('正文尾巴错流（R-C-R 尾段拼到正文）', () => {
+  const think = (text: string): AgentEvent[] => [
+    ev({ type: 'reasoning_start' }),
+    ev({ type: 'reasoning_delta', text }),
+    ev({ type: 'reasoning_end' }),
+  ]
+
+  it('本步无工具：第二段 reasoning 接到正文输出，不进 [思考]', () => {
+    const c = collector()
+    const r = createRenderer(c)
+    for (const e of [
+      ...think('想'),
+      ev({ type: 'text_delta', text: '正文' }),
+      ev({ type: 'text_end' }),
+      ...think('尾巴'),
+      finish(),
+    ])
+      r.on(e)
+    r.done()
+    expect(c.out_()).toBe('正文\n尾巴\n')
+    expect(c.err_()).toContain('[思考] 想')
+    expect(c.err_()).not.toContain('尾巴')
+  })
+
+  it('第二段 reasoning 后又来正文（R-C-R-C）：尾巴照旧按思考打 stderr', () => {
+    const c = collector()
+    const r = createRenderer(c)
+    for (const e of [
+      ...think('想'),
+      ev({ type: 'text_delta', text: '正文' }),
+      ev({ type: 'text_end' }),
+      ...think('尾巴'),
+      ev({ type: 'text_delta', text: '续' }),
+      ev({ type: 'text_end' }),
+      finish(),
+    ])
+      r.on(e)
+    r.done()
+    expect(c.out_()).toBe('正文\n续\n')
+    expect(c.err_()).toContain('尾巴')
+    expect(c.out_()).not.toContain('尾巴')
+  })
+
+  it('本步有工具调用：不拼，尾巴按思考打 stderr', () => {
+    const c = collector()
+    const r = createRenderer(c)
+    for (const e of [
+      ...think('想'),
+      ev({ type: 'text_delta', text: '正文' }),
+      ev({ type: 'text_end' }),
+      ev({ type: 'tool_input_start', id: 't1', name: 'bash' }),
+      ev({ type: 'tool_call', id: 't1', name: 'bash', input: { command: 'ls' } }),
+      ...think('尾巴'),
+      finish(),
+    ])
+      r.on(e)
+    r.done()
+    expect(c.out_()).not.toContain('尾巴')
+    expect(c.err_()).toContain('尾巴')
+  })
+
+  it('上一 step 的 reasoning 不算本步的「第二个」：下一步尾巴不拼', () => {
+    const c = collector()
+    const r = createRenderer(c)
+    for (const e of [
+      ...think('想一'),
+      ev({ type: 'text_delta', text: '正文一' }),
+      ev({ type: 'text_end' }),
+      finish(),
+      ev({ type: 'text_delta', text: '正文二' }),
+      ev({ type: 'text_end' }),
+      ...think('尾巴'),
+      finish(),
+    ])
+      r.on(e)
+    r.done()
+    expect(c.out_()).toBe('正文一\n正文二\n')
+    expect(c.err_()).toContain('尾巴')
   })
 })

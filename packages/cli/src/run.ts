@@ -53,7 +53,6 @@ export async function injectLocalTools(
     'APPLY_PATCH',
     'MEMORY',
     'NOTE',
-    'EVENT',
     'SKILL',
     'SC',
     'IMAGEGEN',

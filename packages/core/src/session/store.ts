@@ -3,20 +3,26 @@ import {
   createWriteStream,
   mkdirSync,
   readFileSync,
+  rmSync,
   type WriteStream,
+  writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import type { Message, Part, Usage } from '../llm/types.ts'
-import type {
-  AsyncCue,
-  LiveMessage,
-  Summary,
-  SummaryStatus,
-  UnloadedRef,
+import type { Message, Part, TurnUsage, Usage } from '../llm/types.ts'
+import {
+  type AsyncCue,
+  indexTokens,
+  type LiveMessage,
+  type Summary,
+  type SummaryLite,
+  type SummaryStatus,
+  type UnloadedRef,
 } from '../loop/assemble.ts'
+import { formatHandoffFile, type Handoff, parseHandoffFile } from '../loop/handoff.ts'
 import { isStubMessage, type RegionSizes } from '../loop/regions.ts'
+import { fingerprintOfSummaries } from '../loop/summarize.ts'
 import { estimateMessageTokens } from '../loop/tokens.ts'
-import { takeOpenTurnSegment, takeSegment, uncoveredRuns } from '../loop/turns.ts'
+import { type SizedStep, takeOpenTurnSegment, takeSegment, uncoveredRuns } from '../loop/turns.ts'
 import { logRun } from '../runlog.ts'
 import type { RawSink } from '../tools/types.ts'
 import { bucketedRel, ensureBucketFile, migrateToBuckets } from './buckets.ts'
@@ -25,7 +31,7 @@ import { type Db, openDb, type SqlValue } from './db.ts'
 import { ensureGitIgnored } from './gitignore.ts'
 import { restoreHistoryOriginals } from './history-originals.ts'
 import { type Leaf, leafName, readLeavesByCovers, writeLeaf as writeLeafFile } from './leaf.ts'
-import { MIGRATIONS, SCHEMA } from './schema.sql.ts'
+import { applyMigrations, SCHEMA } from './schema.sql.ts'
 import { syncSearchIndex } from './search-index.ts'
 import {
   closedDebtOwners,
@@ -71,6 +77,8 @@ export type HistoryRow = {
   /** 轮完成时刻（epoch ms）：ended_at；老轮没有该列时 = started_at + elapsed_ms。没有 elapsed 时是 null。
    * 页脚渲染以 finishedAt 为开关（App.tsx），缺了它历史轮整个页脚不显示 */
   finishedAt: number | null
+  /** 该轮累计 token 用量（多次请求之和）。老轮或未完成轮是 null */
+  usage: TurnUsage | null
 }
 
 /** turn 创建时以 JSON 落进 turns.meta。model 用 `provider/name` 全身份——
@@ -88,7 +96,10 @@ type TurnEndState = 'done' | 'aborted' | 'error'
 export type Segment = {
   from: number
   to: number
-  /** 这一段属于哪个 turn——**一段不会跨 turn**（见 nextSegment）。叶子文件名要用 */
+  /**
+   * 这一段的起始 turn——小 turn 攒批时一段可跨多个连续 turn（见 nextSegment），
+   * 叶子文件名用这一轮的编号。turn 范围由 covers_from/to 反查 turns 表得到
+   */
   turn: number
 }
 
@@ -119,10 +130,17 @@ export type Store = {
   /**
    * 轮定稿时写耗时与结束状态。update 而非改 meta JSON：elapsed 是独立事实列。
    * elapsed **累加**：续接轮每次 send 各记一段干活时长，不含中间停顿。
-   * errorMessage：错误轮的最后一句话（前缀守卫/流错误）。reload 后 UI 的
-   * 「上一轮因错误中断」提示从这来——error notice 只在 webview 内存里
+   * opts.errorMessage：错误轮的最后一句话（前缀守卫/流错误）。reload 后 UI 的
+   * 「上一轮因错误中断」提示从这来——error notice 只在 webview 内存里。
+   * opts.usage：该轮累计 token 用量（session 把每次 step_finish 的 usage 相加，
+   * 续接轮连上一段的合计一起给）；缺省/ null 时保留库里已有值
    */
-  finishTurn(id: number, elapsedMs: number, endState: TurnEndState, errorMessage?: string): void
+  finishTurn(
+    id: number,
+    elapsedMs: number,
+    endState: TurnEndState,
+    opts?: { errorMessage?: string; usage?: TurnUsage | null },
+  ): void
   /**
    * 本视角最后一轮的错误摘要。null = 最后一轮不是错误收尾（或没轮）。
    * turn 续写后 end_state 更新为 done，返回自然变 null——提示自动消失
@@ -164,10 +182,11 @@ export type Store = {
   /** 一段（闭区间 step id）的全部消息，按落库顺序 */
   segmentMessages(segment: Segment): Message[]
   /**
-   * 下一个待摘的**段**：同一个 turn 内一段连续、无摘要覆盖的 step
-   * （提案 §4.3）。候选不依赖 live 状态；太短的也在内——走模型还是落本地 L0
-   * 由调用方按 summaryMinTokens 决定（见 session.summarizeOnce）。
-   * 没有候选返回 null。
+   * 下一个待摘的**段**：一段连续、无摘要覆盖的 step（提案 §4.3）；通常同属
+   * 一个 turn，`turnBatchTokens` > 0 时，已结束、完全未摘的小 turn 会向后
+   * 攒相邻同类小 turn（整轮纳入，最多 8 轮或 token 上限），合成一条 L0。
+   * 候选不依赖 live 状态；太短的也在内——走模型还是落本地 L0 由调用方按
+   * summaryMinTokens 决定（见 session.summarizeOnce）。没有候选返回 null。
    *
    * 单位是 turn 而不是 step：一个 turn 里九次工具往返讲的是同一件事，
    * 按 step 摘等于把它摘九遍（§1.1）。`budgetTokens` 是单段上限，
@@ -176,8 +195,13 @@ export type Store = {
    * `activeTurn` 是**正在跑的那个 turn**：只摘它中间攒满的段，开头那段（含
    * 提问）和末尾还在长的那截等它结束（turns.ts takeOpenTurnSegment）；idle
    * 时传 null。为什么不能只排除最后一个 step，见 nextSegment 的注释。
+   * `turnBatchTokens` 是小 turn 攒批上限；0 = 关闭攒批（每段仍只属一个 turn）。
    */
-  nextSegmentToSummarize(budgetTokens: number, activeTurn: number | null): Segment | null
+  nextSegmentToSummarize(
+    budgetTokens: number,
+    activeTurn: number | null,
+    turnBatchTokens: number,
+  ): Segment | null
   /**
    * 这个会话域不会再续接（任务关闭、已关任务补摘）：以 aborted/error 结束的末轮
    * 也按结束切。不 seal 的话关闭排空摘不到它——边跑边关必中（interrupt 让末轮成
@@ -243,7 +267,8 @@ export type Store = {
    * 任务实测：任务面板显示主任务的 137k live、主任务面板显示任务的几十 k）
    *
    * `real` = 同一次请求 API 报回的输入 token（缓存读写都算，totalInputTokens
-   * 口径）。null = 没拿到（请求失败/被守卫拦下/渠道没报）。各区仍存字符密度
+   * 口径）。null = 没拿到（请求失败/被守卫拦下/渠道没报/服务端多轮
+   * serverRounds——各轮累加的计费量不是上下文大小）。各区仍存字符密度
    * 估算原值，面板按 real/估算和 同比例缩放显示——模型切分各不相同，估算器
    * 校不准，只有 usage 是这个模型的真账（2026-09-29 拍板）
    */
@@ -293,9 +318,15 @@ export type Store = {
    * （那是 unloaded 翻页的查询），但页脚要的「当时模型·耗时」一样得从
    * turns 行读——重启后 lastFooter 这种内存态清零，只剩落盘值可用
    */
-  turnsInfo(
-    turnIds: readonly number[],
-  ): Map<number, { meta: TurnMeta | null; elapsedMs: number | null; finishedAt: number | null }>
+  turnsInfo(turnIds: readonly number[]): Map<
+    number,
+    {
+      meta: TurnMeta | null
+      elapsedMs: number | null
+      finishedAt: number | null
+      usage: TurnUsage | null
+    }
+  >
   /**
    * 最近响应的恢复时刻（epoch ms）。null = 库里没有 assistant 回复。
    *
@@ -307,6 +338,12 @@ export type Store = {
    * 最近 assistant 的口径参考 CC services/compact/microCompact.ts:434；step/轮取较新者为本项目兼容。
    */
   lastRespondedAt(): number | null
+  /** 当前 owner 的超预算工作交接（.simple-code/memory/handoff/<owner>.md），内存缓存 */
+  handoff(): Handoff | null
+  /** 覆盖写入当前 owner 的工作交接 */
+  saveHandoff(handoff: Handoff): void
+  /** 清空当前 owner 的工作交接（stale 压缩点、交接失败或任务关闭） */
+  clearHandoff(): void
   /**
    * 每条 live 消息所在轮的产出模型（turns.meta.model，`provider/name`；
    * 老库无 meta 的轮为 null）。下标对齐 `load()`。给 send 判「历史里哪些
@@ -381,6 +418,21 @@ export type Store = {
   /** summaries 表全部行。调用方自己按 `inContext` 过滤 */
   summaries(): Summary[]
   /**
+   * 可见行的轻量列（不含 text/head/archive_path/name/source，也不回查 turn）：
+   * 选组/尺寸/指纹用。大库可见行上万时整表读全文 50–440ms/kick，这里只取
+   * 判定需要的列
+   */
+  summariesLite(): SummaryLite[]
+  /** 按 id 取可见行全文（只给真正选中要渲染/合并的少量成员）。不存在的 id 忽略 */
+  summariesByIds(ids: number[]): Summary[]
+  /**
+   * 可见行的值指纹（`sqlFingerprint` 的 SQL 现算）：行集或聚合列的值变了
+   * 它就变，别的连接写库也立刻反映。无活预检（session.ts 的 mergeIdle、
+   * `applyMerges` 的 applyIdle）拿它对比「上次完整计算没活」时的记录，
+   * 一致才跳过整表读
+   */
+  summaryFingerprint(): string
+  /**
    * 只取在场行（`in_context = 1`），顺序同 `summaries()`。每步拼装只用得到
    * 这些——全量读要把已被替代的几千行也转成对象，大库每次 40–140ms，一步
    * 读好几遍（2026-11-25 某项目 压测：可见 8888 行、在场 77 行，50ms → 3ms）
@@ -392,18 +444,13 @@ export type Store = {
    *  继承轮带着它的 cue 一起被继承，语义一致。2026-10-14 起不再写入
    *  （cue.ts 换芯为关键词异步注入，走 async_cues），历史行继续渲染 */
   cues(): Map<number, string[]>
-  /**
-   * recall 选择器的轮内注入（selector.ts）：锚在「step 的第 after 条消息之后」。
-   * 一个 turn 至多一条，`ON CONFLICT DO NOTHING`——注入后之后每个请求都要
-   * 在同一位置原样渲染，重写 = 改写已发前缀
-   */
-  saveAsyncCue(
-    turnId: number,
-    cue: { stepId: number; after: number; lines: string[]; names: string[] },
-  ): void
+  /** async_cues 表（选择器时代的轮内注入）：锚在「step 的第 after 条消息
+   *  之后」。写入方 2026-12-08 退役（recall 瘦身），历史行继续渲染（cues()
+   *  同款先例）；touch 的现行注入走 saveTouchCue/touch_cues */
+
   /** 动作联想（touch-cue.ts）：一步至多一条，同样 DO NOTHING、注入后不变 */
   saveTouchCue(cue: { stepId: number; after: number; lines: string[]; names: string[] }): void
-  /** 轮内注入（stepId → 锚点与成品行），选择器与动作联想合并。读自己的 + 主任务的：
+  /** 轮内注入（stepId → 锚点与成品行），async_cues 历史行与动作联想合并。读自己的 + 主任务的：
    *  老任务（v3 fork）继承了主任务原文行，行上的注入照旧渲染；新任务视图里没有
    *  主任务的 step（号段互不重叠），主任务的锚点落不进来 */
   asyncCues(): Map<number, AsyncCue>
@@ -450,6 +497,13 @@ export type Store = {
     memberIds: number[],
   ): number
   /**
+   * 申请停车（碎片兜底第二层，2026-12-15）：只置 parked=1，不动
+   * in_context/status/covers；真正的上下文改写由下一个压缩点的 applyMerges
+   * 完成（前缀不变式）。返回是否命中——只能停自己视角下 ready、未被替代、
+   * 尚未停车的行。
+   */
+  parkSummary(id: number): boolean
+  /**
    * 生效（§9.1 的「生效」）。把所有「待生效」的塌缩换进来：子孙 → 0，
    * 链根 → 1，**一个事务、一次调用全部应用**（不是逐个合并地应用）。
    *
@@ -480,6 +534,10 @@ export type Store = {
   pullPending(): boolean
   /** 压缩点调：把可拉的段的摘要复制成自己的（规则 5），返回复制的行数 */
   pullSegments(): number
+  /** 本会话尚未合回的段区间（任务关闭收口按段归并用，防跨段合出被 finalizeTask 删掉的行） */
+  ownSegmentBounds(): Array<{ floor: number; ceil: number }>
+  /** 算某 step 在本会话视角下的首话与叶子归档路径（关闭收口补全未进场 L0 的 head/archivePath） */
+  headOf(stepId: number): { text: string; archivePath: string }
   /**
    * 段合回检查（规则 4）：full 且段内 step 全被摘要覆盖的段标 merged，主干接着
    * 把所有没拷过的已合回段拷进来（规则 10）。返回主干这次新拷的行数。幂等
@@ -517,6 +575,10 @@ export class SegmentFullError extends Error {
 
 /** migrations 表里「这个老任务的继承上下文已复制」的标记名（task-v3 遗产，关闭时清） */
 export const copyMarker = (owner: string): string => `task-context-copy:${owner}`
+
+/** 当前 owner 的预压缩工作交接文件路径（明文可读，按 owner 隔离） */
+export const handoffPath = (root: string, owner?: string | null): string =>
+  join(root, MEMORY_RELATIVE, 'handoff', `${owner ?? 'main'}.md`)
 
 /** owner 是我们生成的 'task-<base36>'，进 SQL 片段前校验形状（防注入兜底） */
 const safeOwner = (owner: string): string => {
@@ -591,6 +653,17 @@ export function openStore(folderPath: string, opts: { task?: TaskScope } = {}): 
 const TRUNK_SCOPE: TaskScope = { owner: TRUNK, forkTurn: 0, inheritCeil: 0 }
 
 /**
+ * 待生效合并的滞留止损阈值（2026-12-19 校准，12-22 去掉 30 行硬门槛）：
+ * 一次大的 budget 压缩激活十来条 L0 后，后台几秒合完几批 L1 只省 ~2k tokens，
+ * 为这点空间打断刚建好的热缓存（重算 30k–60k）反而亏。12-22 真机 30 行硬门槛
+ * 在 20 秒内连撞两次（短文本 30 行只省 ~1–2k），反复卸载打断缓存，证明条数
+ * 不是体积：只有按真实渲染口径算净省 ≥ 8k tokens 才提前发车，其余一律等下次
+ * 自然压缩点搭车。
+ */
+const STALE_MERGED_CHECK_ROWS = 15
+const STALE_MERGED_SAVED_TOKENS = 8_000
+
+/**
  * 一个会话域视角下的 store。openStore 建主连接后调它；主干视角（`trunk()`）
  * 共用同一连接再调一次——同进程第二个连接会撞锁（lesson
  * sqlite-same-process-busy-timeout-useless），且主干只在这个进程里维护
@@ -607,6 +680,9 @@ function buildStore(
   let trunkView: Store | null = null
   /** seal() 之后：异常结束的末轮不再按「可能续接」留着不摘 */
   let sealed = false
+  const handoffFile = handoffPath(folderPath, scope?.owner)
+  let handoffLoaded = false
+  let handoffCache: Handoff | null = null
   /** 本进程在途摘要登记（与 openStore 同一个键，见 dropUnfinishedSummaries） */
   const inflight = inflightOf(resolve(dir, 'state.db'))
   /** 段的 owner 键（segments.ts）：主任务 ''，主干 'trunk' */
@@ -797,14 +873,15 @@ function buildStore(
       return currentTurn
     },
 
-    finishTurn: (id, elapsedMs, endState, errorMessage) => {
+    finishTurn: (id, elapsedMs, endState, opts) => {
       db.run(
         `UPDATE turns SET elapsed_ms = COALESCE(elapsed_ms, 0) + ?, end_state = ?, ended_at = ?,
-           error_message = ? WHERE id = ?`,
+           error_message = ?, usage = COALESCE(?, usage) WHERE id = ?`,
         elapsedMs,
         endState,
         new Date().toISOString(),
-        errorMessage ?? null,
+        opts?.errorMessage ?? null,
+        opts?.usage == null ? null : JSON.stringify(opts.usage),
         id,
       )
     },
@@ -995,18 +1072,18 @@ function buildStore(
       (db.all<{ u: number | null }>(`SELECT unloaded AS u FROM steps WHERE id = ?`, segment.from)[0]
         ?.u ?? 0) === 1,
 
-    nextSegmentToSummarize: (budgetTokens, activeTurn) =>
+    nextSegmentToSummarize: (budgetTokens, activeTurn, turnBatchTokens) =>
       // 没在跑时，以 aborted/error 结束的最后一轮也按「没结束」切（turn-resume.md）：
       // 下一次 send 可能续进去，现在把末尾那截摘了，续进来的内容会成为同一轮的
       // 另一段，摘要照样割裂。等 send 定了续还是开新轮，它才算结束
-      nextSegment(
-        db,
+      nextSegment(db, {
         budgetTokens,
-        activeTurn ?? (sealed ? null : openAbnormalTurn(db, turnCond)),
+        turnBatchTokens,
+        openTurn: activeTurn ?? (sealed ? null : openAbnormalTurn(db, turnCond)),
         stepVis,
         sumVis,
         ownerEq,
-      ),
+      }),
 
     seal: () => {
       sealed = true
@@ -1153,20 +1230,6 @@ function buildStore(
       return out
     },
 
-    saveAsyncCue: (turnId, cue) => {
-      db.run(
-        `INSERT INTO async_cues(owner, turn_id, step_id, after, lines, names, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(owner, turn_id) DO NOTHING`,
-        scope?.owner ?? '',
-        turnId,
-        cue.stepId,
-        cue.after,
-        JSON.stringify(cue.lines),
-        JSON.stringify(cue.names),
-        new Date().toISOString(),
-      )
-    },
-
     saveTouchCue: (cue) => {
       db.run(
         `INSERT INTO touch_cues(owner, step_id, after, lines, names, created_at) VALUES(?, ?, ?, ?, ?, ?)
@@ -1187,7 +1250,7 @@ function buildStore(
         scope?.owner ?? '',
       ))
         out.set(r.step_id, { after: r.after, lines: JSON.parse(r.lines) as string[] })
-      // 同一步两边都有：锚点同源（offerAsyncCue 一次算出），行拼在选择器之后
+      // 同一步两边都有：锚点同源（offerAsyncCue 一次算出），行拼在 async 历史行之后
       for (const r of db.all<{ step_id: number; after: number; lines: string }>(
         `SELECT step_id, after, lines FROM touch_cues WHERE owner IN ('', ?)`,
         scope?.owner ?? '',
@@ -1241,6 +1304,31 @@ function buildStore(
       if (!row) return null
       const respondedAt = Date.parse(row.responded_at)
       return Math.max(respondedAt, finishedAtOf(row) ?? respondedAt)
+    },
+
+    handoff: () => {
+      if (!handoffLoaded) {
+        handoffLoaded = true
+        try {
+          handoffCache = parseHandoffFile(readFileSync(handoffFile, 'utf8'))
+        } catch {
+          handoffCache = null
+        }
+      }
+      return handoffCache
+    },
+
+    saveHandoff: (h) => {
+      mkdirSync(dirname(handoffFile), { recursive: true })
+      writeFileSync(handoffFile, formatHandoffFile(h, new Date().toISOString()))
+      handoffCache = h
+      handoffLoaded = true
+    },
+
+    clearHandoff: () => {
+      rmSync(handoffFile, { force: true })
+      handoffCache = null
+      handoffLoaded = true
     },
 
     liveTurnModels: () =>
@@ -1400,11 +1488,31 @@ function buildStore(
       )[0]?.n ?? 0,
 
     consumeMergePending: () => {
-      // 标记是主任务的：任务会话不吃它（吃了就把主任务的压缩车票撕了）
-      if (scope) return false
-      const hit = db.all(`SELECT 1 FROM migrations WHERE name = 'merge-rewrite-pending'`).length > 0
-      if (hit) db.run(`DELETE FROM migrations WHERE name = 'merge-rewrite-pending'`)
-      return hit
+      // 主任务的遗留迁移标记：任务会话不吃它（吃了就把主任务的压缩车票撕了）
+      if (!scope) {
+        const hit =
+          db.all(`SELECT 1 FROM migrations WHERE name = 'merge-rewrite-pending'`).length > 0
+        if (hit) {
+          db.run(`DELETE FROM migrations WHERE name = 'merge-rewrite-pending'`)
+          return true
+        }
+      }
+      // 待生效合并大滞留止损（主任务与任务平权）：只数父行在本视角 ready 的在场
+      // 已替代行，与 applyMerges 可收集合一致，生效后归零、不死循环
+      const staleRows = db.all<{ id: number; parent: number }>(
+        `SELECT s.id AS id, s.superseded_by AS parent FROM summaries s
+         WHERE s.${sumVis} AND s.in_context = 1 AND s.superseded_by IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM summaries p
+             WHERE p.id = s.superseded_by AND p.${sumVis} AND p.status = 'ready'
+           )`,
+      )
+      if (staleRows.length < STALE_MERGED_CHECK_ROWS) return false
+      const staleIds = staleRows.map((r) => r.id)
+      const parentIds = [...new Set(staleRows.map((r) => r.parent))]
+      const oldTokens = indexTokens(loadSummariesByIds(db, sumVis, staleIds))
+      const newTokens = indexTokens(loadSummariesByIds(db, sumVis, parentIds))
+      return oldTokens - newTokens >= STALE_MERGED_SAVED_TOKENS
     },
 
     historyOriginals: (live, recentSteps) =>
@@ -1429,8 +1537,9 @@ function buildStore(
         elapsed_ms: number | null
         started_at: string
         ended_at: string | null
+        usage: string | null
       }>(
-        `SELECT id, meta, elapsed_ms, started_at, ended_at FROM turns WHERE id IN (${ids.map(() => '?').join(',')})`,
+        `SELECT id, meta, elapsed_ms, started_at, ended_at, usage FROM turns WHERE id IN (${ids.map(() => '?').join(',')})`,
         ...ids,
       )
       return new Map(
@@ -1440,6 +1549,7 @@ function buildStore(
             meta: r.meta === null ? null : (JSON.parse(r.meta) as TurnMeta),
             elapsedMs: r.elapsed_ms,
             finishedAt: finishedAtOf(r),
+            usage: parseTurnUsage(r.usage),
           },
         ]),
       )
@@ -1465,6 +1575,9 @@ function buildStore(
       }))
     },
     summaries: () => loadSummaries(db, sumVis),
+    summariesLite: () => loadSummariesLite(db, sumVis),
+    summariesByIds: (ids) => loadSummariesByIds(db, sumVis, ids),
+    summaryFingerprint: () => sqlFingerprint(db, sumVis),
     inContextSummaries: () => loadSummaries(db, `(${sumVis}) AND in_context = 1`),
     newestSummaryId: () => {
       const sql = `SELECT MAX(id) AS id FROM summaries WHERE ${sumVis}`
@@ -1562,7 +1675,7 @@ function buildStore(
       const row = db.all<{ id: number; covers_from: number }>(
         `SELECT id, covers_from FROM summaries
          WHERE covers_from <= ? AND covers_to >= ? AND status = 'ready'
-           AND superseded_by IS NULL
+           AND superseded_by IS NULL AND COALESCE(parked, 0) = 0
            AND ${scope ? `owner = '${safeOwner(scope.owner)}'` : 'owner IS NULL'}
            AND ${
              scope
@@ -1658,8 +1771,37 @@ function buildStore(
       return lastRowId(db)
     },
 
+    parkSummary: (id) => {
+      const hit = db.all<{ id: number }>(
+        `SELECT id FROM summaries WHERE id = ? AND ${sumVis} AND status = 'ready'
+           AND superseded_by IS NULL AND COALESCE(parked, 0) = 0`,
+        id,
+      )[0]
+      if (!hit) return false
+      db.run(`UPDATE summaries SET parked = 1 WHERE id = ?`, id)
+      return true
+    },
+
     applyMerges: () => {
-      const all = loadSummaries(db, sumVis)
+      // 无活预检（12-11 profile：无 L0 债的 kick 里 applyMerges 与
+      // mergeWhileDue 各自整表读，6 分钟 901 次 loadSummaries 是 loop_lag
+      // 主因）：上次跑完库值没变 + 行值指纹没变（别的连接写库会被
+      // sqlFingerprint 现查察觉）→ 没有待生效的合并，跳过整表读
+      const idleKey = `${dir}\u0000${segKey}`
+      const fp = sqlFingerprint(db, sumVis)
+      if (applyIdle.get(idleKey) === fp) return new Set<number>()
+      // 只有状态/覆盖区间参与判定，不读 text/head/archive_path/turn 子查询；
+      // 生效/退场时只 UPDATE in_context，返回的 step 集合单独查
+      const all = loadSummariesLite(db, sumVis)
+      const active = all.filter((s) => s.inContext)
+      // 停车行（碎片兜底第二层）：它罩住的内容要从当前视图收掉，别的链根
+      // 也不能跨着它合并/进场。状态判据只看 inContext——apply 过一次后
+      // 这些行都是 0，重算不会再进 off，applyIdle 预检才记得住
+      const parked = all.filter((s) => s.parked === true && s.supersededBy === null)
+      const underParked = (s: SummaryLite): boolean =>
+        parked.some((p) => s.coversFrom >= p.coversFrom && s.coversTo <= p.coversTo)
+      const overlapsParked = (s: SummaryLite): boolean =>
+        parked.some((p) => s.coversFrom <= p.coversTo && s.coversTo >= p.coversFrom)
       // 链根：自己没被谁合并（superseded_by NULL）、ready、下面还压着**别的**
       // 在场行。两种形态都收：还没生效的（!inContext，正常待生效），和已被
       // activateBacklog 先翻进场、成员还压着的（inContext）——压缩点上
@@ -1668,9 +1810,13 @@ function buildStore(
       // openStore 被 repairAppliedChains 收——reload 在非压缩点改写前缀
       // （2026-09-24 两个目录 reload 后首请求双双 PrefixBrokenError）
       const candidates = all.filter(
-        (s) => s.supersededBy === null && s.status === 'ready' && coversActive(all, s),
+        (s) =>
+          s.parked !== true &&
+          s.supersededBy === null &&
+          s.status === 'ready' &&
+          coversActive(active, s) &&
+          !overlapsParked(s),
       )
-      if (candidates.length === 0) return new Set<number>()
 
       // 极大根：候选里被**别的候选**罩住的出局。不滤的话等宽互罩会死锁——
       // 两条同范围 L1 互为 root，off 把双双翻 0、roots 循环又把双双翻回 1，
@@ -1703,6 +1849,14 @@ function buildStore(
           }
         }
       }
+      // 停车行及其子树：把仍在场的行翻 0（前缀不变式：这是压缩点）
+      for (const s of all) {
+        if (s.inContext && underParked(s)) off.add(s.id)
+      }
+      if (candidates.length === 0 && off.size === 0) {
+        applyIdle.set(idleKey, fingerprintOfSummaries(all))
+        return new Set<number>()
+      }
 
       db.transaction(() => {
         for (const id of off) {
@@ -1712,6 +1866,10 @@ function buildStore(
           db.run(`UPDATE summaries SET in_context = 1 WHERE id = ?`, root.id)
         }
       })
+      // 库值没变（off 空且 roots 本就全在场，UPDATE 全是同值）才记「没活」
+      // 指纹；fp 是进函数时查的，值没动就仍然有效。有变化则清掉旧记录
+      if (off.size === 0 && roots.every((r) => r.inContext)) applyIdle.set(idleKey, fp)
+      else applyIdle.delete(idleKey)
 
       // 被关掉的行覆盖的 step —— 调用方拿去修剪内存里的截断存根。covers 在
       // step 语义下是 step 区间（L0 单点、L1/L2 是收编后的宽区间），照区间
@@ -1759,17 +1917,26 @@ function buildStore(
       if (!pullEnabled()) return rows
       db.transaction(() => {
         for (const seg of pullableSegments(db, segKey, pullBelow(), true))
-          rows += copySegmentRoots(db, seg, segKey, (id) => headOfStep(db, id), folderPath)
+          rows += copySegmentRoots(db, seg, segKey, (id) => headOfStep(db, id, seg.owner), folderPath)
       })
       return rows
     },
+
+    ownSegmentBounds: () =>
+      db.all<{ floor: number; ceil: number }>(
+        `SELECT step_floor AS floor, step_ceil AS ceil FROM segments
+         WHERE owner = ? AND state <> 'merged' ORDER BY step_floor`,
+        segKey,
+      ),
+
+    headOf: (stepId) => headOfStep(db, stepId, segKey),
 
     mergeSegments: () => {
       let rows = 0
       db.transaction(() => {
         mergeReadySegments(db, folderPath)
         for (const seg of pullableSegments(db, TRUNK, Number.POSITIVE_INFINITY))
-          rows += copySegmentRoots(db, seg, TRUNK, (id) => headOfStep(db, id), folderPath)
+          rows += copySegmentRoots(db, seg, TRUNK, (id) => headOfStep(db, id, seg.owner), folderPath)
       })
       return rows
     },
@@ -1807,13 +1974,7 @@ function buildStore(
  * 是开库时出的问题。
  */
 function migrate(db: Db): void {
-  for (const sql of MIGRATIONS) {
-    try {
-      db.run(sql)
-    } catch (error) {
-      if (!String(error).includes('duplicate column')) throw error
-    }
-  }
+  applyMigrations(db)
   // prompt_snapshot 单行表（id=1）→ 按 owner 分行（schema.sql.ts 的表注释
   // 写了翻车现场）。老表没有 owner 列且主键卡着 CHECK(id=1)，加列进不去，
   // 只能重建。PRAGMA 查形状做判据：每天开库都跑，新库/迁完的库一次
@@ -1903,13 +2064,9 @@ function inflightOf(dbPath: string): Set<number> {
 
 /** root 的覆盖范围内有没有**别的**还在 context 里的行——没有它就没什么可
  * 「生效」的。排除自身：不排的话每条在场行都是自己的 root，apply 永远非空 */
-function coversActive(all: Summary[], root: Summary): boolean {
-  return all.some(
-    (s) =>
-      s.id !== root.id &&
-      s.inContext &&
-      s.coversFrom >= root.coversFrom &&
-      s.coversTo <= root.coversTo,
+function coversActive(active: SummaryLite[], root: SummaryLite): boolean {
+  return active.some(
+    (s) => s.id !== root.id && s.coversFrom >= root.coversFrom && s.coversTo <= root.coversTo,
   )
 }
 
@@ -2034,9 +2191,10 @@ function historyPageOnce(
       elapsed_ms: number | null
       started_at: string
       ended_at: string | null
+      usage: string | null
     }>(
       `SELECT m.id, m.turn_id AS turnId, m.step_id AS stepId, m.role, m.state, m.content_json,
-              t.meta, t.elapsed_ms, t.started_at, t.ended_at
+              t.meta, t.elapsed_ms, t.started_at, t.ended_at, t.usage
        FROM messages m JOIN turns t ON t.id = m.turn_id
        WHERE ${historyStates(q.live)} AND ${q.own} AND ${q.turnCondT}
          AND m.id NOT IN (SELECT value FROM json_each(?)) ${where}
@@ -2076,6 +2234,7 @@ function historyPageOnce(
       meta: r.meta === null ? null : (JSON.parse(r.meta) as TurnMeta),
       elapsedMs: r.elapsed_ms,
       finishedAt: finishedAtOf(r),
+      usage: parseTurnUsage(r.usage),
     })
   }
   return { rows: out, next }
@@ -2153,6 +2312,11 @@ function finishedAtOf(r: {
   return r.elapsed_ms === null ? null : Date.parse(r.started_at) + r.elapsed_ms
 }
 
+/** turns.usage 的 JSON 串 → TurnUsage。NULL = 老轮/没跑成请求 */
+function parseTurnUsage(raw: string | null): TurnUsage | null {
+  return raw === null ? null : (JSON.parse(raw) as TurnUsage)
+}
+
 /**
  * 消息的身份。直接用序列化后的内容——canonical 格式里没有时间戳之类的
  * 易变字段，同样内容必然得到同样的串。
@@ -2185,7 +2349,7 @@ function createStep(db: Db, turnId: number, id: number): number {
 // 任务侧不行——对话每次 save 重插自己的 live 行、fork 后新 id 落在任务段
 // 之上，任务自己的行 id 反而更小，按 id 排就把自己的行排到继承行前面，
 // 下标整体错位：存一次，继承行被当成自己的写进任务段、真消息被当继承跳过
-// （2026-09-23 task-uo518x 真机：任务第一轮的三条被替换成 t273 的 MCP 消息）
+// （2026-09-23 task-demo3 真机：任务第一轮的三条被替换成 t273 的 MCP 消息）
 function loadStepIds(db: Db, msgVis: string): number[] {
   return db
     .all<{ step_id: number }>(
@@ -2288,6 +2452,7 @@ type SummaryRow = {
   archive_path: string | null
   name: string | null
   source: string | null
+  parked: number | null
   turn_from: number | null
   turn_to: number | null
 }
@@ -2298,14 +2463,15 @@ type SummaryRow = {
  * 不让 SQL 结果集的形状漏进上层——`assembleContext` 是纯函数，不该知道
  * 数据是从 SQLite 来的（CLAUDE.md §3.2 的同类理由）。
  */
-function loadSummaries(db: Db, where: string): Summary[] {
+function loadSummaries(db: Db, where: string, params: SqlValue[] = []): Summary[] {
   return db
     .all<SummaryRow>(
       `SELECT id, level, covers_from, covers_to, text, status, in_context, superseded_by,
-              head, archive_path, name, owner, source,
+              head, archive_path, name, owner, source, parked,
               (SELECT turn_id FROM steps WHERE id = covers_from) AS turn_from,
               (SELECT turn_id FROM steps WHERE id = covers_to) AS turn_to
        FROM summaries WHERE ${where} ORDER BY covers_from, level`,
+      ...params,
     )
     .map((row) => ({
       id: row.id,
@@ -2320,6 +2486,7 @@ function loadSummaries(db: Db, where: string): Summary[] {
       text: row.text,
       status: row.status as SummaryStatus,
       owner: row.owner ?? null,
+      ...(row.parked === 1 ? { parked: true } : {}),
       ...(row.source !== null ? { source: row.source } : {}),
       // SQLite 没有布尔类型，存的是 0/1
       inContext: row.in_context === 1,
@@ -2328,6 +2495,67 @@ function loadSummaries(db: Db, where: string): Summary[] {
       archivePath: row.archive_path,
     }))
 }
+
+type SummaryLiteRow = {
+  id: number
+  level: number
+  covers_from: number
+  covers_to: number
+  status: string
+  in_context: number
+  superseded_by: number | null
+  owner: string | null
+  parked: number | null
+}
+
+function loadSummariesLite(db: Db, where: string): SummaryLite[] {
+  return db
+    .all<SummaryLiteRow>(
+      `SELECT id, level, covers_from, covers_to, status, in_context, superseded_by, owner, parked
+       FROM summaries WHERE ${where}`,
+    )
+    .map((row) => ({
+      id: row.id,
+      level: row.level,
+      coversFrom: row.covers_from,
+      coversTo: row.covers_to,
+      status: row.status as SummaryStatus,
+      owner: row.owner ?? null,
+      ...(row.parked === 1 ? { parked: true } : {}),
+      inContext: row.in_context === 1,
+      supersededBy: row.superseded_by,
+    }))
+}
+
+function loadSummariesByIds(db: Db, where: string, ids: number[]): Summary[] {
+  if (ids.length === 0) return []
+  const unique = [...new Set(ids)]
+  const out: Summary[] = []
+  // SQLite 变量上限默认 999；分块稳妥
+  for (let i = 0; i < unique.length; i += 500) {
+    const chunk = unique.slice(i, i + 500)
+    const marks = chunk.map(() => '?').join(', ')
+    out.push(...loadSummaries(db, `(${where}) AND id IN (${marks})`, chunk))
+  }
+  return out
+}
+
+/**
+ * 可见行的值指纹：`loop/summarize.ts` 的 `fingerprintOfSummaries` 的 SQL 版，
+ * 公式逐项一致（有测试锁定）。记录时用 JS 版从刚读的快照算（size 与指纹
+ * 严格同状态），预检时用这条 SQL 现算——别的连接/进程写库（终端 sc 与
+ * 扩展共库）写的行值直接进聚合，天然被察觉，不需要 data_version 或进程内
+ * 写时失效。不含 text 长度的理由见 JS 版注释
+ */
+function sqlFingerprint(db: Db, where: string): string {
+  const row = db.all<Record<string, number>>(
+    `SELECT COUNT(*) n, COALESCE(SUM(id), 0) sid, COALESCE(SUM(id * id), 0) sid2, COALESCE(SUM(level), 0) slvl, COALESCE(SUM(level * id), 0) slvlId, COALESCE(SUM(covers_from), 0) scf, COALESCE(SUM(covers_to), 0) sct, COALESCE(SUM(id * in_context), 0) sic, COALESCE(SUM(id * id * in_context), 0) sic2, COALESCE(SUM(id * (status = 'ready')), 0) srdy, COALESCE(SUM(id * (status = 'pending')), 0) spend, COALESCE(SUM(id * (status = 'generating')), 0) sgen, COALESCE(SUM(superseded_by), 0) ssup, COALESCE(SUM(id * (superseded_by IS NOT NULL)), 0) ssupId, COALESCE(SUM(id * (COALESCE(parked, 0) = 1)), 0) spark, COALESCE(SUM(id * id * (COALESCE(parked, 0) = 1)), 0) sparkId FROM summaries WHERE ${where}`,
+  )[0]!
+  return Object.values(row).join('\u0000')
+}
+
+/** 每个 db+视图上次 applyMerges「没活」（库里值没变）时的指纹，键 `${dir}\0${owner}` */
+const applyIdle = new Map<string, string>()
 
 /**
  * 每条消息属于哪个 turn：老消息保留原归属，新增的算在当前 turn 名下。
@@ -2394,8 +2622,22 @@ function segmentMessagesOf(db: Db, segment: Segment): Message[] {
   return rows.map((row) => JSON.parse(row.content_json) as Message)
 }
 
+/** 小 turn 攒批最多跨几轮（与 schema.memory.turnBatchTokens 注释同步） */
+const TURN_BATCH_MAX = 8
+
+type NextSegmentOpts = {
+  budgetTokens: number
+  turnBatchTokens: number
+  /** 没结束的 turn：正在跑的，或以 aborted/error 结束、可能被续的最后一轮 */
+  openTurn: number | null
+  /** 「占着 context」只数自己的 live 行（messages.owner 判据，无别名） */
+  ownerEq: string
+  stepVis: string
+  sumVis: string
+}
+
 /**
- * 挑下一个待摘的段：先选 turn，再在 turn 内切。
+ * 挑下一个待摘的段：先选 turn，再在 turn 内切；小 turn 可向后攒批。
  *
  * **占着 context 的 turn 排前面，然后才按 turn 序。** 光按 id 升序的话，摘要
  * 线程会从最老的 turn 开始排队，而那些 turn 的消息早被卸干净了——一条 live 行
@@ -2404,22 +2646,20 @@ function segmentMessagesOf(db: Db, segment: Segment): Message[] {
  *
  * 仍然**不排除**它们（只是排后面）：排除会让 covers 出洞、L1 合并再也接不上
  * （§6.6 同一个坑）。
+ *
+ * **小 turn 攒批**（`turnBatchTokens` > 0）：已结束、完全未摘、整轮估算不超过
+ * 上限（且不超过单段预算）的小 turn，向后攒时间轴上相邻的同类小 turn，累计到
+ * token 上限或 `TURN_BATCH_MAX` 轮就停；只纳入整轮，绝不在阈值处切开一个
+ * turn。下一轮若是大 turn / 已摘过 / 有号段洞（fork 预留段）就停在它前面。
+ * 这样几十轮几百 token 的短对话不再一条一摘，索引不被固定外壳吃满。
  */
-function nextSegment(
-  db: Db,
-  budgetTokens: number,
-  /** 没结束的 turn：正在跑的，或以 aborted/error 结束、可能被续的最后一轮 */
-  openTurn: number | null,
-  stepVis: string,
-  sumVis: string,
-  /** 「占着 context」只数自己的 live 行（messages.owner 判据，无别名） */
-  ownerEq: string,
-): Segment | null {
+function nextSegment(db: Db, opts: NextSegmentOpts): Segment | null {
+  const { budgetTokens, turnBatchTokens, openTurn, ownerEq, stepVis, sumVis } = opts
   // 按区间判，不把 covers 逐号展开（同 0c46ea6 的两处）：step 号稀疏（每段跳
   // SEGMENT_WIDTH），高层行跨度随段数涨——10-30 真库 4536 行跨度总和 670 万，
   // 展开要 0.4–1s，每个 step 跑完都在主线程同步来一遍（step_persist kickMs）；
   // 再涨下去过 V8 上限抛 RangeError，被 summarizeOnce 吞掉，摘要静默停摆
-  const covered = coverage(
+  const { covered, merged } = coverage(
     db.all<{ covers_from: number; covers_to: number }>(
       `SELECT covers_from, covers_to FROM summaries WHERE ${sumVis}`,
     ),
@@ -2436,21 +2676,75 @@ function nextSegment(
   // 现在没结束的 turn 只摘中间攒满的段，规则见 turns.ts takeOpenTurnSegment。
   // **idle 时传 null**：那会儿最后一个 turn 也结束了，按没结束切的话空闲摘要
   // 永远够不着最需要摘的那一轮的末尾
-  const rows = db.all<{ id: number; turn_id: number; holds_context: number }>(
-    // holds_context 用非相关的 IN，先走 messages_live(state, id) 取出 live 行（几百条）
-    // 的 step_id。原来是逐个 step 的 EXISTS：走 messages_step 找到行后回表取
-    // state/owner，两列排在 content_json 之后，主任务 3 万多行约 109MB 溢出页每个
-    // step 跑完全读一遍；内存紧时页被系统回收，主线程卡在 pread 约 400ms
-    // （2026-10-31 实测，note kick-summary-sync-cost-480ms）。IN 撞上 NULL 得 NULL
-    // 而不是 0，下面判 === 1，与 EXISTS 同义
-    `SELECT s.id, s.turn_id, s.id IN (
+  // 2026-12-16 真机（主任务 step_persist 95ms/cpu 40ms）：全量 SELECT 可见
+  // steps 每次要过 4 万行 + 4 千个 turn 的 JS 分组排序。覆盖区间之外的
+  // step 通常只有当前未结束轮的几条——先按区间取出未覆盖 step，只对它们
+  // 所属的 turn 回查完整 step 列（否则 isWholeSmall/takeOpenTurnSegment 的
+  // first/last 会被截断）。
+  const fullRows = () =>
+    db.all<{ id: number; turn_id: number; holds_context: number }>(
+      // holds_context 用非相关的 IN，先走 messages_live(state, id) 取出 live 行（几百条）
+      // 的 step_id。原来是逐个 step 的 EXISTS：走 messages_step 找到行后回表取
+      // state/owner，两列排在 content_json 之后，主任务 3 万多行约 109MB 溢出页每个
+      // step 跑完全读一遍；内存紧时页被系统回收，主线程卡在 pread 约 400ms
+      // （2026-10-31 实测，note kick-summary-sync-cost-480ms）。IN 撞上 NULL 得 NULL
+      // 而不是 0，下面判 === 1，与 EXISTS 同义
+      // JOIN messages + GROUP BY 会为每条消息走一遍 messages_step；改用 EXISTS
+      // 命中第一条就停（2026-12-16 某真库 37ms → 20ms）
+      `SELECT s.id, s.turn_id, s.id IN (
        SELECT m2.step_id FROM messages m2 WHERE m2.state = 'live' AND m2.${ownerEq}
      ) AS holds_context
      FROM steps s
-     JOIN messages m ON m.step_id = s.id -- 空消息的 step 不当候选
      WHERE ${stepVis}
-     GROUP BY s.id ORDER BY s.id`,
-  )
+       AND EXISTS(SELECT 1 FROM messages m WHERE m.step_id = s.id) -- 空消息的 step 不当候选
+     ORDER BY s.id`,
+    )
+
+  let rows: { id: number; turn_id: number; holds_context: number }[]
+  if (merged.length === 0) {
+    rows = fullRows()
+  } else {
+    const bounds = db.all<{ lo: number | null; hi: number | null }>(
+      `SELECT MIN(id) AS lo, MAX(id) AS hi FROM steps`,
+    )[0]
+    if (
+      bounds?.lo === null ||
+      bounds?.lo === undefined ||
+      bounds.hi === null ||
+      bounds.hi === undefined
+    )
+      return null
+    const gaps = uncoveredRanges(merged, bounds.lo, bounds.hi)
+    if (gaps.length === 0) return null
+    // 覆盖区间很碎时退回全量查询：每段一次查询会线性放大 turn 列表探测
+    if (gaps.length > 64) {
+      rows = fullRows()
+    } else {
+      const uncovered: { id: number; turn_id: number }[] = []
+      const gapSql = `SELECT s.id, s.turn_id FROM steps s
+        WHERE s.id BETWEEN ? AND ? AND ${stepVis}
+          AND EXISTS(SELECT 1 FROM messages m WHERE m.step_id = s.id)`
+      for (const [lo, hi] of gaps)
+        uncovered.push(...db.all<{ id: number; turn_id: number }>(gapSql, lo, hi))
+      if (uncovered.length === 0) return null
+      const turnIds = [...new Set(uncovered.map((r) => r.turn_id))]
+      if (turnIds.length > 200) {
+        rows = fullRows()
+      } else {
+        const marks = turnIds.map(() => '?').join(', ')
+        rows = db.all<{ id: number; turn_id: number; holds_context: number }>(
+          `SELECT s.id, s.turn_id, s.id IN (
+             SELECT m2.step_id FROM messages m2 WHERE m2.state = 'live' AND m2.${ownerEq}
+           ) AS holds_context
+           FROM steps s
+           WHERE s.turn_id IN (${marks})
+             AND EXISTS(SELECT 1 FROM messages m WHERE m.step_id = s.id)
+           ORDER BY s.id`,
+          ...turnIds,
+        )
+      }
+    }
+  }
 
   const turns = new Map<number, { id: number; holds: boolean }[]>()
   for (const row of rows) {
@@ -2465,23 +2759,37 @@ function nextSegment(
 
   const size = (id: number) =>
     stepMessagesOf(db, id).reduce((sum, m) => sum + estimateMessageTokens(m.parts), 0)
+  const batchLimit = Math.min(turnBatchTokens, budgetTokens)
+  const chrono = [...turns.entries()]
+    .sort(([, left], [, right]) => (left[0]?.id ?? 0) - (right[0]?.id ?? 0))
+    .map(([turn]) => turn)
   for (const [turn, steps] of ordered) {
     const ids = steps.map((s) => s.id)
     const runs = uncoveredRuns(ids, covered)
-    // 结束了的 turn 取第一段连续未覆盖的 step
-    const segment =
-      turn === openTurn
-        ? takeOpenTurnSegment({
-            runs,
-            first: ids[0] ?? 0,
-            last: ids[ids.length - 1] ?? 0,
-            size,
-            budget: budgetTokens,
-          })
-        : takeSegment(
-            (runs[0] ?? []).map((id) => ({ id, tokens: size(id) })),
-            budgetTokens,
-          )
+    if (turn === openTurn) {
+      const segment = takeOpenTurnSegment({
+        runs,
+        first: ids[0] ?? 0,
+        last: ids[ids.length - 1] ?? 0,
+        size,
+        budget: budgetTokens,
+      })
+      const first = segment[0]
+      const last = segment[segment.length - 1]
+      if (first && last) return { from: first.id, to: last.id, turn }
+      continue
+    }
+    const run = runs[0] ?? []
+    const sized = run.map((id) => ({ id, tokens: size(id) }))
+    const isWholeSmall =
+      turnBatchTokens > 0 &&
+      runs.length === 1 &&
+      run.length === ids.length &&
+      sized.length > 0 &&
+      tokensOf(sized) <= batchLimit
+    const segment = isWholeSmall
+      ? batchSmallTurns({ turns, chrono, covered, size, openTurn, limit: batchLimit }, turn, sized)
+      : takeSegment(sized, budgetTokens)
     const first = segment[0]
     const last = segment[segment.length - 1]
     if (first && last) return { from: first.id, to: last.id, turn }
@@ -2489,8 +2797,84 @@ function nextSegment(
   return null
 }
 
+type BatchTurnCtx = {
+  turns: Map<number, { id: number; holds: boolean }[]>
+  /** 按第一个 step id 排的 turn 时间轴（与 ordered 的 holds 优先不同） */
+  chrono: number[]
+  covered: (id: number) => boolean
+  size: (id: number) => number
+  openTurn: number | null
+  /** min(turnBatchTokens, budgetTokens) */
+  limit: number
+}
+
+/**
+ * 从 startTurn 的整轮 sized 开始，向后攒相邻小 turn。只纳入整轮：下一轮加进来
+ * 会超过 limit（或没装下整轮）就停在它前面，留给下一次调用开头，绝不在阈值
+ * 处切 turn。后续的下一轮必须完全未摘、已结束、step 首尾相接（不跨已覆盖行
+ * 或号段洞）。
+ */
+function batchSmallTurns(ctx: BatchTurnCtx, startTurn: number, first: SizedStep[]): SizedStep[] {
+  const batch = [...first]
+  const start = ctx.chrono.indexOf(startTurn)
+  let used = tokensOf(batch)
+  let lastId = batch[batch.length - 1]?.id ?? 0
+  for (let i = start + 1, count = 1; count < TURN_BATCH_MAX; i++, count++) {
+    if (used >= ctx.limit) break
+    const turn = ctx.chrono[i]
+    if (turn === undefined || turn === ctx.openTurn) break
+    const ids = (ctx.turns.get(turn) ?? []).map((s) => s.id)
+    const runs = uncoveredRuns(ids, ctx.covered)
+    const run = runs[0] ?? []
+    if (runs.length !== 1 || run.length !== ids.length || run[0] !== lastId + 1) break
+    const next = sizeFitting(run, ctx.size, ctx.limit - used)
+    if (next === null) break
+    batch.push(...next)
+    used += tokensOf(next)
+    lastId = next[next.length - 1]?.id ?? lastId
+  }
+  return batch
+}
+
+/** 整轮估算；超过剩余的限额立即返回 null，大 turn 不必把所有 step 都算一遍 */
+function sizeFitting(
+  ids: number[],
+  size: (id: number) => number,
+  remaining: number,
+): SizedStep[] | null {
+  const out: SizedStep[] = []
+  let total = 0
+  for (const id of ids) {
+    const tokens = size(id)
+    total += tokens
+    if (total > remaining) return null
+    out.push({ id, tokens })
+  }
+  return out
+}
+
+const tokensOf = (steps: SizedStep[]): number => steps.reduce((sum, step) => sum + step.tokens, 0)
+
+/** [lo,hi] 内未被 covers 并集覆盖的 id 段（升序） */
+function uncoveredRanges(merged: [number, number][], lo: number, hi: number): [number, number][] {
+  const out: [number, number][] = []
+  let cur = lo
+  for (const [from, to] of merged) {
+    if (to < cur) continue
+    if (from > hi) break
+    if (from > cur) out.push([cur, Math.min(hi, from - 1)])
+    cur = Math.max(cur, to + 1)
+    if (cur > hi) break
+  }
+  if (cur <= hi) out.push([cur, hi])
+  return out
+}
+
 /** covers 区间并集的成员判定：排序、合并相交/相邻，二分查找 */
-function coverage(rows: { covers_from: number; covers_to: number }[]): (id: number) => boolean {
+function coverage(rows: { covers_from: number; covers_to: number }[]): {
+  covered: (id: number) => boolean
+  merged: [number, number][]
+} {
   const merged: [number, number][] = []
   for (const { covers_from: from, covers_to: to } of [...rows].sort(
     (a, b) => a.covers_from - b.covers_from,
@@ -2499,17 +2883,20 @@ function coverage(rows: { covers_from: number; covers_to: number }[]): (id: numb
     if (last && from <= last[1] + 1) last[1] = Math.max(last[1], to)
     else merged.push([from, to])
   }
-  return (id) => {
-    let lo = 0
-    let hi = merged.length - 1
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1
-      const [from, to] = merged[mid] as [number, number]
-      if (id < from) hi = mid - 1
-      else if (id > to) lo = mid + 1
-      else return true
-    }
-    return false
+  return {
+    merged,
+    covered: (id) => {
+      let lo = 0
+      let hi = merged.length - 1
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        const [from, to] = merged[mid] as [number, number]
+        if (id < from) hi = mid - 1
+        else if (id > to) lo = mid + 1
+        else return true
+      }
+      return false
+    },
   }
 }
 
@@ -2722,9 +3109,12 @@ function headOfStep(db: Db, stepId: number, owner = ''): { text: string; archive
   const turnId = picked?.row.turn_id ?? 0
   const part = message?.parts.find((p) => p.type === 'text')
   const raw = part?.type === 'text' ? part.text : `(${message?.parts[0]?.type ?? '空'})`
-  // 存根里可能已经带着「[已卸载，完整内容见 …]」——那是上一次卸载写进正文的，
-  // 当摘要正文会很难读。截在提示之前
-  const clean = raw.split('\n[已卸载')[0] ?? raw
+  // 存根里可能已经带着「[已卸载…]」——那是上一次卸载写进正文的，当摘要
+  // 正文会很难读。截在提示之前。带 `\n` 的三种形态（unload.ts isStubbed）：
+  // `\n# [已卸载]`（2026-12-12 起）、两种旧版挂路径；整串 `# [已卸载]`
+  // （输出整块清空）不会出现在这里——headOfStep 只切 text part，对话文字
+  // 从不被裁
+  const clean = raw.split(/\n#? ?\[已卸载/)[0] ?? raw
   const text = clean.length <= COMPACT_HEAD_CHARS ? clean : `${clean.slice(0, COMPACT_HEAD_CHARS)}…`
   // **给模型的是叶子，不是 raw 归档。**
   //

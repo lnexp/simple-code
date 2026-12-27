@@ -351,18 +351,16 @@ describe('空闲摘要', () => {
     const f = summaryFetch()
     const { dir, session } = await sessionWithHistory(f.impl)
 
-    // **turn 语义**：一个 turn 一条 L0（超过 segmentTokens 才切段，这里远不到）。
-    // 两轮对话切出 4 个 step，最后一个可能还在跑（保守跳过），归到 2 个 turn
+    // 默认攒批上限 2000：两轮短对话合成一条 L0；之后没有新 turn，再调也不重复摘
     await session.summarizeIdle()
     await session.summarizeIdle()
     await session.summarizeIdle() // 没有新 turn 了
     await session.close()
 
     const rows = summariesOf(dir)
-    expect(rows).toHaveLength(2)
-    expect(f.calls()).toBe(2)
-    // **对照：至少有一条盖住不止一个 step。** 没有这条的话，退回「一个 step
-    // 一条」的实现在别的夹具上也能凑出 2 条，测的就不是 turn 粒度了
+    expect(rows).toHaveLength(1)
+    expect(f.calls()).toBe(1)
+    // 对照：盖住不止一个 step（确实是整轮攒批，不是退回一个 step 一条）
     expect(rows.some((row) => row.coversTo > row.coversFrom)).toBe(true)
   })
 

@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { Message } from '../src/llm/types.ts'
 import { estimateMessageTokens } from '../src/loop/tokens.ts'
-import { type ClipOptions, unloadMessage } from '../src/loop/unload.ts'
+import { type ClipOptions, isStubbed, unloadMessage } from '../src/loop/unload.ts'
 
 const ARCHIVE = '.simple-code/memory/turns/turn-000042.jsonl'
 const long = (n: number) => 'x'.repeat(n)
-const OPTS: ClipOptions = { threshold: 1000, keepHeadChars: 300, archive: ARCHIVE }
+const OPTS: ClipOptions = { threshold: 1000, keepHeadChars: 300 }
 
 const toolResult = (output: string): Message => ({
   role: 'tool',
@@ -14,7 +14,12 @@ const toolResult = (output: string): Message => ({
 const toolCall = (command: string): Message => ({
   role: 'assistant',
   parts: [
-    { type: 'tool_call', id: 't1', name: 'bash', input: { command, cwd: '.', timeout: 120 } },
+    {
+      type: 'tool_call',
+      id: 't1',
+      name: 'bash',
+      input: { command, desc: '跑全量测试', cwd: '.', timeout: 120 },
+    },
   ],
 })
 const text = (t: string): Message => ({ role: 'assistant', parts: [{ type: 'text', text: t }] })
@@ -24,13 +29,18 @@ const commandOf = (m: Message) =>
   String((m.parts[0] as { input: { command: unknown } }).input.command)
 
 describe('第 0 层裁剪：只裁工具输入输出', () => {
-  it('tool_result 超过阈值才裁，保留头部 + 归档路径', () => {
-    const out = unloadMessage(toolResult(`开头是关键\n${long(9000)}`), OPTS)
+  it('tool_result 超过阈值整块清成极简占位：头尾正文一个字不留（2026-12-12 拍板）', () => {
+    const out = unloadMessage(toolResult(`开头是关键\n${long(9000)}\n1 failed | 424 passed`), OPTS)
 
     const part = out.parts[0] as { output: string; toolCallId: string; isError: boolean }
-    expect(part.output).toContain(ARCHIVE) // 模型靠它知道去哪 cat
-    expect(part.output).toContain('开头是关键') // 保头不保尾：动词和目标在开头
-    expect(part.output.length).toBeLessThan(400)
+    expect(part.output).toBe('# [已卸载]') // 极简占位，不挂路径
+    expect(part.output).not.toContain('完整内容见') // 2026-12-12 起路径不进存根
+    // 留两头会诱导模型「看着像有答案」不重跑就下判断（9-28 方案 C 被推翻
+    // 的理由）：grep 列表留头几条会当成全部命中、测试统计留尾部行会当成
+    // 跑过了
+    expect(part.output).not.toContain('开头是关键')
+    expect(part.output).not.toContain('424 passed')
+    expect(part.output).not.toContain('省略')
     // 配对和错误标记必须原样留着，否则 normalize 会当成孤儿处理
     expect(part.toolCallId).toBe('t1')
     expect(part.isError).toBe(false)
@@ -40,16 +50,21 @@ describe('第 0 层裁剪：只裁工具输入输出', () => {
     // 把整个 input 换成字符串会让类型从 object 变 string，破坏工具 schema，
     // 模型下一轮就看不懂那条历史了。而 `cat > f <<EOF ...500行... EOF`
     // 这种命令能有几万字符，必须能裁
-    const out = unloadMessage(toolCall(long(9000)), OPTS)
+    const out = unloadMessage(
+      toolCall(`cd /repo && pnpm test\n--reporter=dot\n${long(9000)}`),
+      OPTS,
+    )
 
     const part = out.parts[0] as { id: string; name: string; input: Record<string, unknown> }
     expect(typeof part.input).toBe('object') // 前提：还是对象，不是字符串
+    expect(part.input.desc).toBe('跑全量测试') // desc 说「干什么」，原样保留
     expect(part.input.cwd).toBe('.') // 几十字节的字段不动
     expect(part.input.timeout).toBe(120)
     expect(part.id).toBe('t1') // 配对要用
     expect(part.name).toBe('bash') // 分发要用
-    expect(String(part.input.command)).toContain(ARCHIVE)
-    expect(String(part.input.command).length).toBeLessThan(400)
+    // 只留首行：第二行起（管道续行、heredoc 正文）整段丢弃，即使剩余预算
+    // 还装得下
+    expect(part.input.command).toBe(`cd /repo && pnpm test\n# [已卸载]`)
   })
 
   it('**对话文本一个字不动**，多长都不动（§4.2 落地）', () => {
@@ -104,22 +119,25 @@ describe('第 0 层裁剪：只裁工具输入输出', () => {
     }
   })
 
-  it('**对照：裁完必须比原文短**——keepHeadChars 配得比阈值大时原样返回', () => {
-    // 两个旋钮各管一件事（「什么时候动手」和「留多少」），没有约束保证前者
-    // 更大。判一下比让用户自己去对两个数靠谱
-    const msg = toolResult(long(1200))
-    const silly: ClipOptions = { threshold: 1000, keepHeadChars: 5000, archive: ARCHIVE }
-    expect(unloadMessage(msg, silly)).toEqual(msg)
-    // 前提：同一条消息在正常配置下**是会被裁的**，否则上面测的是「压根没超阈值」
-    expect(outputOf(unloadMessage(msg, OPTS))).toContain(ARCHIVE)
+  it('**对照：裁完必须比原文短**——首行 + 占位比原文还长时原样返回', () => {
+    // 输出侧占位固定 7 字，比它长的都能清；命令侧没有这个保证——首行全
+    // 保留再加占位可能超过原文（如 `ls`），判一下比让用户自己去对数靠谱
+    expect(outputOf(unloadMessage(toolResult(long(1200)), OPTS))).toBe('# [已卸载]')
+    const silly: ClipOptions = { threshold: 1000, keepHeadChars: 5000 }
+    const cmd = toolCall(long(1200)) // 单行 1200 字，首行 < keepHeadChars
+    expect(unloadMessage(cmd, silly)).toEqual(cmd)
+    // 前提：同一条命令在正常配置下**是会被裁的**，否则上面测的是「压根没超阈值」
+    expect(commandOf(unloadMessage(cmd, OPTS)).endsWith('# [已卸载]')).toBe(true)
   })
 
-  it('保留的是**头部**，不是尾部', () => {
-    // 跟 bash 输出截断（tools/truncate.ts 保两端）相反，是有理由的：
-    // 写文件、跑测试、git 操作的动词和目标都在开头
+  it('输出什么正文都不保留；命令保留的是首行', () => {
     const out = outputOf(unloadMessage(toolResult(`开头是关键\n${long(5000)}结尾不重要`), OPTS))
-    expect(out).toContain('开头是关键')
+    expect(out).not.toContain('开头是关键')
     expect(out).not.toContain('结尾不重要')
+    const cmd = commandOf(
+      unloadMessage(toolCall(`第一行命令\n${long(50)}`), { threshold: 0, keepHeadChars: 300 }),
+    )
+    expect(cmd).toBe('第一行命令\n# [已卸载]')
   })
 
   it('**reasoning 原样保留**，连 signature 都不动', () => {
@@ -169,7 +187,7 @@ describe('裁剪幂等', () => {
     expect(commandOf(cmdOnce).match(/已卸载/g)).toHaveLength(1)
   })
 
-  it('无 `#` 的老存根也要认，正文恰好这样结尾的也一并跳过（保守方向的误伤）', () => {
+  it('老存根（带/不带 `#`、挂路径）也要认，正文恰好这样结尾的也一并跳过（保守方向的误伤）', () => {
     // 两件事共用一个判据，所以合成一条测：
     // ① 现在只有 shell 版（带 `#`）会新产生，但 §4.2 之前文本也会被裁，
     //    那批无 `#` 的存根还在库里，会被读回来再走一遍裁剪
@@ -180,17 +198,29 @@ describe('裁剪幂等', () => {
     // 前提：它确实超了阈值——不然测的是「压根没进裁剪分支」
     expect(outputOf(legacy).length).toBeGreaterThan(OPTS.threshold)
     expect(unloadMessage(legacy, OPTS)).toEqual(legacy)
+    // shell 版老存根同样跳过
+    const legacyShell = toolResult(`${long(1200)}\n# [已卸载，完整内容见 ${ARCHIVE}]`)
+    expect(unloadMessage(legacyShell, OPTS)).toEqual(legacyShell)
+  })
+
+  it('isStubbed 认全部四种形态，不误伤普通正文（2026-12-12：整串占位也是存根）', () => {
+    // ① 输出整块清空：整串恰好是占位（无换行、无正文）
+    expect(isStubbed('# [已卸载]')).toBe(true)
+    // ② 命令新形态：首行 + 占位；含 be0e2f0 过渡期的「头 + 省略行 + 尾 + 占位」
+    expect(isStubbed(`头\n# [已卸载]`)).toBe(true)
+    expect(isStubbed(`头\n# …（省略 100 字符）…\n尾\n# [已卸载]`)).toBe(true)
+    // ③④ 旧版挂路径（shell / 文本）
+    expect(isStubbed(`头\n# [已卸载，完整内容见 ${ARCHIVE}]`)).toBe(true)
+    expect(isStubbed(`头\n[已卸载，完整内容见 ${ARCHIVE}]`)).toBe(true)
+    // 负例：字样在单行正文末尾、前面是空格不是换行——不是存根
+    expect(isStubbed('说明：这是 # [已卸载]')).toBe(false)
+    expect(isStubbed('[已卸载]')).toBe(false)
+    expect(isStubbed('正常讨论「已卸载」机制的正文')).toBe(false)
   })
 })
 
-describe('输出留头 + 留尾（2026-09-28 方案 C：命令 200 / 输出头 100 + 尾 100）', () => {
-  const C: ClipOptions = {
-    threshold: 0,
-    keepHeadChars: 200,
-    outputHeadChars: 100,
-    outputTailChars: 100,
-    archive: ARCHIVE,
-  }
+describe('输出整块清空 + 命令只留首行（2026-12-12 拍板）', () => {
+  const C: ClipOptions = { threshold: 0, keepHeadChars: 200 }
   // 真实形状：开头是无关报错，结论在最后一行（本项目 t16495「类型检查与相关测试」）
   const testRun = [
     "error TS5058: The specified path does not exist: 'packages/vscode/webview/tsconfig.json'.",
@@ -200,48 +230,40 @@ describe('输出留头 + 留尾（2026-09-28 方案 C：命令 200 / 输出头 1
     '',
   ].join('\n')
 
-  it('尾部结论保住，头部开头保住，中间省略并注明字数', () => {
+  it('输出只剩占位：头尾都不留（推翻 9-28 方案 C 的理由就在这）', () => {
     const out = outputOf(unloadMessage(toolResult(testRun), C))
-    expect(out).toContain('error TS5058') // 头
-    expect(out).toContain('1 failed | 424 passed (425)') // 尾：只留头时会被裁掉的那句
-    expect(out).not.toContain('case 10 passed') // 中间确实省了
-    expect(out).toMatch(/# …（省略 \d+ 字符）…/)
-    expect(out.length).toBeLessThan(testRun.length)
+    expect(out).toBe('# [已卸载]')
+    expect(out).not.toContain('error TS5058') // 头：开头是无关报错
+    expect(out).not.toContain('1 failed | 424 passed (425)') // 尾：留着它模型就不重跑直接下判断
   })
 
-  it('**通知仍在末尾**：isStubbed 认得出、再裁一遍原样返回（幂等）', () => {
+  it('**幂等**：占位再裁一遍原样返回（isStubbed 认整串占位）', () => {
     const once = unloadMessage(toolResult(testRun), C)
-    expect(outputOf(once).endsWith(`# [已卸载，完整内容见 ${ARCHIVE}]`)).toBe(true)
+    expect(outputOf(once)).toBe('# [已卸载]')
     expect(unloadMessage(once, C)).toEqual(once)
   })
 
-  it('两端对齐行边界：头不留半行、尾不以半行开头', () => {
-    const out = outputOf(unloadMessage(toolResult(testRun), C))
-    const [head, rest] = out.split(/\n# …（省略 \d+ 字符）…\n/)
-    expect(testRun.split('\n')).toContain(head?.split('\n').at(-1))
-    const tailFirstLine = rest?.split('\n')[0]
-    expect(testRun.split('\n')).toContain(tailFirstLine)
-  })
-
-  it('阈值 0 也不做赔本买卖：裁完不比原文短就原样留着', () => {
-    const short = 'x'.repeat(150)
+  it('阈值 0 也不做赔本买卖：短于占位（7 字）的原样留着', () => {
+    const short = 'x'.repeat(6)
     expect(outputOf(unloadMessage(toolResult(short), C))).toBe(short)
   })
 
-  it('命令只留头 200，不留尾（heredoc 的尾巴是终止符，留了诱导续写）', () => {
+  it('命令只留首行（heredoc 正文整段丢弃——半截多行比单行更诱导续写）', () => {
     const cmd = `cd /repo && python3 - <<'EOF'\n${Array.from({ length: 40 }, (_, i) => `print(${i})`).join('\n')}\nEOF`
     const out = commandOf(unloadMessage(toolCall(cmd), C))
-    expect(out.startsWith("cd /repo && python3 - <<'EOF'")).toBe(true)
+    expect(out).toBe(`cd /repo && python3 - <<'EOF'\n# [已卸载]`)
     expect(out).not.toContain('print(39)')
-    expect(out).not.toContain('省略')
-    expect(out.length).toBeLessThan(260)
   })
 
-  it('没配头尾时退回只留头（旧行为，测试夹具与旧配置不受影响）', () => {
-    const out = outputOf(
-      unloadMessage(toolResult(testRun), { threshold: 0, keepHeadChars: 100, archive: ARCHIVE }),
-    )
-    expect(out).not.toContain('424 passed')
-    expect(out).not.toContain('省略')
+  it('超长单行命令按 keepHeadChars 硬截首行 + 占位', () => {
+    const out = commandOf(unloadMessage(toolCall(long(9000)), { threshold: 0, keepHeadChars: 120 }))
+    expect(out).toBe(`${long(120)}\n# [已卸载]`)
+  })
+
+  it('阈值内原样不动：低于 threshold 一个字不裁', () => {
+    const medium = 'x'.repeat(150)
+    const opts: ClipOptions = { threshold: 200, keepHeadChars: 120 }
+    expect(outputOf(unloadMessage(toolResult(medium), opts))).toBe(medium)
+    expect(commandOf(unloadMessage(toolCall(medium), opts))).toBe(medium)
   })
 })

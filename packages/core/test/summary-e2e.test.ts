@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '../src/events.ts'
 import type { Message, Request, Usage } from '../src/llm/types.ts'
 import type { StreamEvent } from '../src/loop/retry.ts'
@@ -70,9 +70,6 @@ const CONFIG = {
   // 见 merge-e2e 里同一处的说明：夹具太短，用生产默认阈值裁不动
   memory: {
     unloadTargetRatio: 0.001,
-    // 原 stubTurns: 1（存根区装 1 轮）。按 step 数（2026-09-28）等价写法：本夹具
-    // 第 1 轮是 2 个 step（user 一条 + assistant 一条），装满它就是 2
-    stubSteps: 2,
     keepHeadChars: 40,
     idleSummarizeDelayMs: 0,
     clipThresholdChars: 0,
@@ -119,6 +116,25 @@ const summaryFetch = (text: string) =>
       new ReadableStream<Uint8Array>({
         start(c) {
           c.enqueue(new TextEncoder().encode(SUMMARY_SSE(text)))
+          c.close()
+        },
+      }),
+      { status: 200 },
+    )) as unknown as typeof fetch
+
+/** openai-chat 摘要流：text 走 delta.content，usage 里带网关多轮字段 */
+const openaiSummaryFetch = (text: string, usageExtra: Record<string, unknown> = {}) =>
+  (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          const chunks = [
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })}`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}`,
+            `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35, ...usageExtra } })}`,
+            'data: [DONE]',
+          ]
+          c.enqueue(new TextEncoder().encode(`${chunks.join('\n\n')}\n\n`))
           c.close()
         },
       }),
@@ -237,6 +253,46 @@ describe('摘要端到端', () => {
     expect(urls.every((u) => u.startsWith('https://cheap.test'))).toBe(true)
   })
 
+  it('**摘要流中途断开 → 重试成功，半截文本不拼进结果**', async () => {
+    const { dir, globalPath } = await workspace({
+      loop: { retry: { maxAttempts: 3, initialDelayMs: 1, backoffFactor: 2, maxDelayMs: 5 } },
+    })
+    let calls = 0
+    const flakyFetch = (async () => {
+      calls++
+      const body = calls === 1 ? SUMMARY_SSE('半截') : SUMMARY_SSE('重试后的摘要')
+      // 第一次砍掉 message_stop：parseStream 视为流被提前断开（可重试），
+      // 且之前已经吐过 text_delta——重试会发 restart，collectText 必须清空半截
+      const text = calls === 1 ? body.split('event: message_stop')[0] : body
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new TextEncoder().encode(text))
+            c.close()
+          },
+        }),
+        { status: 200 },
+      )
+    }) as unknown as typeof fetch
+    const rec = recordingStream([says('答一')])
+    const session = await getSession(dir, {
+      globalPath,
+      env: { TEST_KEY: KEY },
+      tools: [],
+      stream: rec.stream,
+      fetchImpl: flakyFetch,
+      skipLock: true,
+    })
+
+    await drain(session.send(long('第一个问题')))
+    await session.summarizeIdle()
+    await session.close()
+
+    expect(calls).toBe(2)
+    expect(openStoreSummaries(dir)[0]?.status).toBe('ready')
+    expect(openStoreSummaries(dir)[0]?.text).toBe('重试后的摘要')
+  })
+
   it('**摘要生成 → 卸载 → 模型看到「头部+摘要+路径」**', async () => {
     const { dir, globalPath } = await workspace()
     const rec = recordingStream([says('答一'), says('答二'), says('答三')])
@@ -306,7 +362,9 @@ describe('摘要端到端', () => {
     const last = rec.sent.at(-1)?.messages
     expect(textOf(last)).toContain('第一个问题') // 头部还在
     expect(wireOf(last)).toContain('已卸载') // 3a 的截断存根
-    expect(wireOf(last)).toContain('turn-') // 归档路径
+    // 2026-12-12 起存根不挂归档路径（模型抄错存根会把路径拼进命令），
+    // 指路交给摘要行；这里钉「不是空洞」靠头部和占位两件
+    expect(wireOf(last)).toContain('# [已卸载]') // 极简占位
     // **对话文本一个字没少**（§11.4）。原来这条 turn 的提问会被裁成头部，
     // 现在只有工具那两个字段变。「不是空洞」因此比原来更强
     expect(textOf(last)).toContain(long('第一个问题'))
@@ -454,6 +512,75 @@ describe('摘要端到端', () => {
     expect(leaves[0]?.name).toBe('配置项摸底')
     expect(leaves[0]?.body).toContain('## 涉及文件')
     expect(leaves[0]?.coversTo).toBeGreaterThanOrEqual(leaves[0]?.coversFrom ?? 0)
+  })
+
+  it('**副模型 llm_usage 记网关多轮 rounds**（2026-12-17：522k 峰值的口径要能从日志分辨）', async () => {
+    const { dir, globalPath } = await workspace({
+      providers: {
+        p: {
+          protocol: 'openai-chat',
+          baseUrl: 'https://example.invalid',
+          apiKey: '${TEST_KEY}',
+          models: { m: { contextWindow: 3_000 } },
+        },
+      },
+    })
+    const rec = recordingStream([says('答一'), says('答二')])
+    const calls: Record<string, unknown>[] = []
+    const mod = await import('../src/runlog.ts')
+    const spy = vi.spyOn(mod, 'logRun').mockImplementation((ev) => void calls.push(ev))
+    try {
+      const session = await getSession(dir, {
+        globalPath,
+        env: { TEST_KEY: KEY },
+        tools: [],
+        stream: rec.stream,
+        fetchImpl: openaiSummaryFetch(
+          '名称: 多轮摘要\n描述: 读了 config.ts\n\n## 用户要求\n看看配置',
+          { aigw: { rounds: 3, complete: true } },
+        ),
+        skipLock: true,
+      })
+      await drain(session.send(long('第一个问题')))
+      await drain(session.send(long('第二个问题')))
+      await session.summarizeIdle()
+      await session.close()
+    } finally {
+      spy.mockRestore()
+    }
+    const side = calls.filter((c) => c.ev === 'llm_usage' && c.tag === 'summary')
+    expect(side.length).toBeGreaterThanOrEqual(1)
+    expect(side[0]).toMatchObject({ rounds: 3 })
+  })
+
+  it('**小 turn 攒批：连续短轮合成一条 L0，叶子用首轮号、covers 跨两轮**', async () => {
+    const { dir, globalPath } = await workspace()
+    const rec = recordingStream([says('答一'), says('答二')])
+    const session = await getSession(dir, {
+      globalPath,
+      env: { TEST_KEY: KEY },
+      tools: [],
+      stream: rec.stream,
+      fetchImpl: summaryFetch('名称: 两轮短问答\n描述: 两轮都问了配置\n\n## 用户要求\n问配置'),
+      skipLock: true,
+    })
+    const q = (label: string) => `${label}${'这是短问题内容'.repeat(15)}`
+
+    await drain(session.send(q('第一问')))
+    await drain(session.send(q('第二问')))
+    await session.summarizeIdle()
+    await session.close()
+
+    const rows = openStoreSummaries(dir)
+    expect(rows).toHaveLength(1) // 前提：两轮短对话合在一起，不是两条
+    const row = rows[0]
+    expect(row?.status).toBe('ready')
+    expect(row?.turnTo).toBeGreaterThan(row?.turnFrom ?? 0)
+    expect(row?.coversTo).toBeGreaterThan(row?.coversFrom ?? 0)
+    const leaves = listLeaves(join(dir, MEMORY_RELATIVE))
+    expect(leaves).toHaveLength(1)
+    expect(leaves[0]?.turn).toBe(row?.turnFrom)
+    expect(leaves[0]?.coversTo).toBe(row?.coversTo)
   })
 
   it('**模型没按格式输出时也写叶子**，正文为空但文件必须在', async () => {
